@@ -1057,3 +1057,22 @@ test("shouldCheckForUpdates respects cache timestamp and custom interval", () =>
     assert.equal(shouldCheckForUpdates(now - 12 * 3600 * 1000, 12, now), true);
     assert.equal(shouldCheckForUpdates(now - 5 * 3600 * 1000, 4, now), true);
 });
+
+test("buildRoleAvatarMap extracts avatar URLs from *_roles storage keys", () => {
+    const { buildRoleAvatarMap } = require("./utils.js");
+    const storage = {
+        plutomall_account_1_roles: [
+            { roleId: 101, name: "Alpha", avatar: "https://example.com/a.png" },
+            { roleId: 102, name: "Beta" }
+        ],
+        lilithstore_roles: [
+            { roleId: "201", name: "Gamma", avatar: "https://example.com/g.png" }
+        ],
+        unrelated_key: [{ roleId: 999, avatar: "https://example.com/x.png" }]
+    };
+    assert.deepEqual(buildRoleAvatarMap(storage), {
+        "101": "https://example.com/a.png",
+        "201": "https://example.com/g.png"
+    });
+    assert.deepEqual(buildRoleAvatarMap(null), {});
+});

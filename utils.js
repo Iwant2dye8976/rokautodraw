@@ -1766,11 +1766,26 @@ function shouldCheckForUpdates(lastCheckedAt, intervalHours = DEFAULT_UPDATE_CHE
     return now - Number(lastCheckedAt) >= hours * 3600 * 1000;
 }
 
+function buildRoleAvatarMap(storageObj) {
+    const map = {};
+    if (!storageObj || typeof storageObj !== "object") return map;
+    for (const [key, val] of Object.entries(storageObj)) {
+        if (key.endsWith("_roles") && Array.isArray(val)) {
+            for (const r of val) {
+                if (r?.roleId && r?.avatar) {
+                    map[String(r.roleId)] = r.avatar;
+                }
+            }
+        }
+    }
+    return map;
+}
+
 if (typeof module !== "undefined") {
     module.exports = {
         STORE_CONFIG, STORE_NAMES, isReloginStoreUrl, accountStorageKey,
         parseJwtPayload, getJwtExp, isJwtExpired, isJwtExpiringSoon, isExpiredTokenResponse, parseWebhookUrls, buildWebhookBody,
-        getWebhookPhotoEndpoint, buildDiscordImagePayload,
+        getWebhookPhotoEndpoint, buildDiscordImagePayload, buildRoleAvatarMap,
         getRewardIcons, buildSingleDiscordRewardEmbed, getRoleDrawCount,
         getNextUtcResetTime, getPreResetReloginTime, getPreviousUtcResetTime, getCurrentWeekKey, getTodayUtcDateString, isUtcResetMissed,
         normalizeSearchText, parseSearchQuery, matchesSearch, toCsv, escapeCsvCell,

@@ -154,7 +154,7 @@ function drawOffscreenRoundRect(ctx, x, y, w, h, r) {
     ctx.closePath();
 }
 
-async function renderPodiumBlobOffscreen(ranked, weekKey, lang) {
+async function renderPodiumBlobOffscreen(ranked, weekKey, lang, roleAvatarMap = {}) {
     if (typeof OffscreenCanvas === "undefined") return null;
     const top3 = ranked.slice(0, 3);
     const runnersUp = ranked.slice(3, 8);
@@ -240,6 +240,19 @@ async function renderPodiumBlobOffscreen(ranked, weekKey, lang) {
 
         const podiumBaseline = curY + 248;
 
+        const slotBitmaps = await Promise.all(slots.map(async (slot) => {
+            const avatarUrl = slot.char.avatar || roleAvatarMap[String(slot.char.roleId)] || "";
+            if (!avatarUrl || typeof createImageBitmap !== "function") return null;
+            try {
+                const res = await fetch(avatarUrl);
+                if (!res || !res.ok) return null;
+                const imgBlob = await res.blob();
+                return await createImageBitmap(imgBlob);
+            } catch {
+                return null;
+            }
+        }));
+
         for (let i = 0; i < slots.length; i++) {
             const slot = slots[i];
             const cfg = rankColors[slot.rank];
@@ -305,12 +318,23 @@ async function renderPodiumBlobOffscreen(ranked, weekKey, lang) {
             ctx.fillStyle = "#252320";
             ctx.fill();
 
-            const initials = getInitials(slot.char.name);
-            ctx.fillStyle = "#faf9f5";
-            ctx.font = `bold ${slot.rank === 1 ? 16 : 13}px sans-serif`;
-            ctx.textAlign = "center";
-            ctx.textBaseline = "middle";
-            ctx.fillText(initials, avatarX, avatarY);
+            const bitmap = slotBitmaps[i];
+            if (bitmap) {
+                ctx.save();
+                ctx.beginPath();
+                ctx.arc(avatarX, avatarY, avatarR, 0, Math.PI * 2);
+                ctx.clip();
+                ctx.drawImage(bitmap, avatarX - avatarR, avatarY - avatarR, avatarR * 2, avatarR * 2);
+                ctx.restore();
+                bitmap.close();
+            } else {
+                const initials = getInitials(slot.char.name);
+                ctx.fillStyle = "#faf9f5";
+                ctx.font = `bold ${slot.rank === 1 ? 16 : 13}px sans-serif`;
+                ctx.textAlign = "center";
+                ctx.textBaseline = "middle";
+                ctx.fillText(initials, avatarX, avatarY);
+            }
 
             ctx.fillStyle = cfg.main;
             drawOffscreenRoundRect(ctx, avatarX - 14, avatarY + avatarR - 7, 28, 15, 7.5);
@@ -483,7 +507,8 @@ async function maybeSendAutoLeaderboardWebhook() {
         const title = `${t("shareModalTitle", {}, lang)} (${currentWeek})`;
         const caption = t("leaderboardMeta", {}, lang);
 
-        const blob = await renderPodiumBlobOffscreen(ranked, currentWeek, lang);
+        const roleAvatarMap = buildRoleAvatarMap(allStorage);
+        const blob = await renderPodiumBlobOffscreen(ranked, currentWeek, lang, roleAvatarMap);
         if (!blob) {
             console.warn("[LilithDraw] Could not render offscreen podium blob");
             return;
@@ -1169,7 +1194,7 @@ async function checkForUpdates(force = false) {
     }
 
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 10000);
+    const timeoutId = setTimeout(() => controller.abort(new Error("Request timed out")), 15000);
     try {
         const res = await fetch(GITHUB_RELEASE_API_URL, {
             headers: { Accept: "application/vnd.github+json" },
