@@ -1557,17 +1557,28 @@ async function enqueueExpiredAccounts(expiredQueue) {
     if (expiredQueue.length === 0) return;
     const { autoReloginEnabled } = await chrome.storage.local.get("autoReloginEnabled");
     if (autoReloginEnabled !== true) return;
-    const session = await chrome.storage.session.get(["autoReloginStartedAt", "autoReloginQueue"]);
+    const session = await chrome.storage.session.get([
+        "autoReloginStartedAt",
+        "autoReloginMall",
+        "autoReloginAccountId",
+        "autoReloginQueue",
+        "autoReloginQueueIndex",
+    ]);
     const isRunning = Number.isFinite(session.autoReloginStartedAt) &&
         Date.now() - session.autoReloginStartedAt < 5 * 60 * 1000;
     if (isRunning) {
-        const merged = Array.isArray(session.autoReloginQueue) ? [...session.autoReloginQueue] : [];
+        const merged = Array.isArray(session.autoReloginQueue) && session.autoReloginQueue.length > 0
+            ? [...session.autoReloginQueue]
+            : [{ mall: session.autoReloginMall, accountId: session.autoReloginAccountId }];
         for (const item of expiredQueue) {
             if (!merged.some(q => q.mall === item.mall && q.accountId === item.accountId)) {
                 merged.push(item);
             }
         }
-        await chrome.storage.session.set({ autoReloginQueue: merged });
+        await chrome.storage.session.set({
+            autoReloginQueue: merged,
+            autoReloginQueueIndex: session.autoReloginQueueIndex ?? 0,
+        });
     } else {
         await chrome.storage.session.set({
             autoReloginQueue: expiredQueue,
