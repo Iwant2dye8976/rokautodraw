@@ -152,7 +152,7 @@ async function reportFinished(success, error) {
         let credentials;
         try {
             const response = await chrome.runtime.sendMessage({ action: "getReloginCredentials" });
-            if (response?.error === "Không có phiên tự đăng nhập hợp lệ" || response?.error === "No valid auto-relogin session") {
+            if (response?.code === "NO_SESSION") {
                 credentials = null;
             } else if (response?.error) {
                 throw new Error(response.error);

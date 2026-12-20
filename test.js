@@ -1076,3 +1076,24 @@ test("buildRoleAvatarMap extracts avatar URLs from *_roles storage keys", () => 
     });
     assert.deepEqual(buildRoleAvatarMap(null), {});
 });
+
+test("mergeReloginQueue seeds active relogin account and deduplicates queued items", () => {
+    const { mergeReloginQueue } = require("./utils.js");
+    const seeded = mergeReloginQueue(undefined, "plutomall", "p1", [
+        { mall: "plutomall", accountId: "p1" },
+        { mall: "lilithstore", accountId: "l1" },
+    ]);
+    assert.deepEqual(seeded, [
+        { mall: "plutomall", accountId: "p1" },
+        { mall: "lilithstore", accountId: "l1" },
+    ]);
+    const appended = mergeReloginQueue(seeded, "plutomall", "p1", [
+        { mall: "lilithstore", accountId: "l1" },
+        { mall: "lilithstore", accountId: "l2" },
+    ]);
+    assert.deepEqual(appended, [
+        { mall: "plutomall", accountId: "p1" },
+        { mall: "lilithstore", accountId: "l1" },
+        { mall: "lilithstore", accountId: "l2" },
+    ]);
+});

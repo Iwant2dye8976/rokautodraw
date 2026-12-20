@@ -1387,6 +1387,19 @@ function filterRolesForDraw(roles, favIds, drawFavoritesOnly) {
     return { rolesToDraw: sorted, filteredByFavorites: false };
 }
 
+function mergeReloginQueue(existingQueue, activeMall, activeAccountId, itemsToAdd) {
+    const merged = Array.isArray(existingQueue) && existingQueue.length > 0
+        ? [...existingQueue]
+        : (activeMall ? [{ mall: activeMall, accountId: activeAccountId }] : []);
+    for (const item of Array.isArray(itemsToAdd) ? itemsToAdd : []) {
+        if (!item?.mall) continue;
+        if (!merged.some(q => q.mall === item.mall && q.accountId === item.accountId)) {
+            merged.push({ mall: item.mall, accountId: item.accountId });
+        }
+    }
+    return merged;
+}
+
 function progressReloginQueue(queue, currentIndex, expectedMall, expectedAccountId, failure = null) {
     if (!Array.isArray(queue) || !queue[currentIndex]) return null;
     const current = queue[currentIndex];
@@ -1790,7 +1803,7 @@ if (typeof module !== "undefined") {
         getNextUtcResetTime, getPreResetReloginTime, getPreviousUtcResetTime, getCurrentWeekKey, getTodayUtcDateString, isUtcResetMissed,
         normalizeSearchText, parseSearchQuery, matchesSearch, toCsv, escapeCsvCell,
         stripStoreAccountsPasswords, hasValidCredentials, mergeRewardTotals, REWARD_POINTS, getRewardPoints,
-        filterRolesForDraw, progressReloginQueue, getAlarmSyncPlan, mergeWeeklyStats, getTopCharacterRewards, getRankedCharacterScores, getInitials, encryptJsonWithPassphrase, decryptJsonWithPassphrase,
+        filterRolesForDraw, mergeReloginQueue, progressReloginQueue, getAlarmSyncPlan, mergeWeeklyStats, getTopCharacterRewards, getRankedCharacterScores, getInitials, encryptJsonWithPassphrase, decryptJsonWithPassphrase,
         extractAllAccountsDraws, hasAccountsWithDrawsLeft,
         buildExportSettings, CONFIG_SETTING_VALIDATORS, POPUP_TABS, normalizePopupTab,
         SUPPORTED_LANGUAGES, DEFAULT_LANGUAGE, normalizeLanguage,

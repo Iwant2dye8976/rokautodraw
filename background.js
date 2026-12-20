@@ -6,6 +6,14 @@ const activeRelogins = new Set();
 const activeReloginRefreshes = new Set();
 const activeReloginAccountChecks = new Set();
 
+function getSenderOrigin(sender) {
+    try {
+        return new URL(sender?.url || "").origin;
+    } catch {
+        return "";
+    }
+}
+
 async function getLanguage() {
     try {
         const { language } = await chrome.storage.local.get("language");
@@ -802,7 +810,7 @@ async function fetchJson(url, options = {}, accountId, retries = 1) {
         if (response.status === 401 || response.status === 403) {
             const mall = detectMallFromUrl(url);
             if (mall) {
-                void setStoreData(mall, { isValidToken: false }, accountId);
+                await setStoreData(mall, { isValidToken: false }, accountId);
                 void enqueueOrOpenRelogin(mall, accountId);
             }
         }
@@ -819,7 +827,7 @@ async function fetchJson(url, options = {}, accountId, retries = 1) {
         if (response.ok && isExpiredTokenResponse(json)) {
             const mall = detectMallFromUrl(url);
             if (mall) {
-                void setStoreData(mall, { isValidToken: false }, accountId);
+                await setStoreData(mall, { isValidToken: false }, accountId);
                 void enqueueOrOpenRelogin(mall, accountId);
             }
             const lang = await getLanguage();
@@ -834,6 +842,16 @@ async function fetchJson(url, options = {}, accountId, retries = 1) {
             const error = new Error(json?.msg || json?.message || t("apiHttpError", { status: response.status }, lang));
             error.status = response.status;
             throw error;
+        }
+        const rawCode = json?.code ?? json?.ret;
+        if (rawCode !== undefined && rawCode !== null) {
+            const numericCode = Number(rawCode);
+            if (Number.isFinite(numericCode) && numericCode !== 0 && numericCode !== 200) {
+                const lang = await getLanguage();
+                const error = new Error(json?.msg || json?.message || t("apiHttpError", { status: numericCode }, lang));
+                error.code = numericCode;
+                throw error;
+            }
         }
 
         return json;
@@ -1567,14 +1585,12 @@ async function enqueueExpiredAccounts(expiredQueue) {
     const isRunning = Number.isFinite(session.autoReloginStartedAt) &&
         Date.now() - session.autoReloginStartedAt < 5 * 60 * 1000;
     if (isRunning) {
-        const merged = Array.isArray(session.autoReloginQueue) && session.autoReloginQueue.length > 0
-            ? [...session.autoReloginQueue]
-            : [{ mall: session.autoReloginMall, accountId: session.autoReloginAccountId }];
-        for (const item of expiredQueue) {
-            if (!merged.some(q => q.mall === item.mall && q.accountId === item.accountId)) {
-                merged.push(item);
-            }
-        }
+        const merged = mergeReloginQueue(
+            session.autoReloginQueue,
+            session.autoReloginMall,
+            session.autoReloginAccountId,
+            expiredQueue
+        );
         await chrome.storage.session.set({
             autoReloginQueue: merged,
             autoReloginQueueIndex: session.autoReloginQueueIndex ?? 0,
@@ -1619,13 +1635,13 @@ async function autoDrawAllMalls(trigger = "triggerAutoCheck") {
             const accountId = account.id;
             try {
                 const token = await getToken(mall, accountId);
-                if (token && isJwtExpired(token)) {
+                if (!token || isJwtExpired(token)) {
                     expiredQueue.push({ mall, accountId });
                     continue;
                 }
                 await autoDrawMall(mall, trigger, accountId);
                 const { isValidToken } = await getStoreData(mall, accountId);
-                if (token && isValidToken === false && !expiredQueue.some(item => item.mall === mall && item.accountId === accountId)) {
+                if (isValidToken === false && !expiredQueue.some(item => item.mall === mall && item.accountId === accountId)) {
                     expiredQueue.push({ mall, accountId });
                 }
             } catch (e) {
@@ -2068,15 +2084,24 @@ async function getDrawHistory(token, roleOrRoleId, mall, accountId) {
     const config = STORE_CONFIG[mall];
     const params = new URLSearchParams({
         language: lang === "vi" ? "vi" : "en", osType: "pc",
-        name: character.name, avatar: character.avatar,
+        name: character.name, avatar: character.avatar || "",
         svrId: character.svrId, svrName: "", roleId: character.roleId,
         gmEnvId: "", bbxRegion: "global",
         appId: identifiers.appId, appUid: identifiers.appUid,
         page: 1, size: 20,
+        _t: String(Date.now()),
     });
     return fetchJson(
         `https://plat-campaign-api.lilithgame.com/page/${config.pageId}/reward-history?${params}`,
-        { headers: { accept: "application/json", authorization: token } },
+        {
+            headers: {
+                accept: "application/json",
+                authorization: token,
+                "Cache-Control": "no-cache, no-store, must-revalidate",
+                Pragma: "no-cache",
+            },
+            cache: "no-store",
+        },
         accountId
     );
 }
@@ -2267,12 +2292,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
                     "autoReloginIsManual",
                 ]),
             ]);
-            let origin;
-            try {
-                origin = new URL(sender.url || "").origin;
-            } catch {
-                origin = "";
-            }
+            const origin = getSenderOrigin(sender);
             const mall = session.autoReloginMall;
             const account = await getStoreAccount(mall, session.autoReloginAccountId);
             if (
@@ -2285,7 +2305,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
                 (settings.autoReloginEnabled !== true && session.autoReloginIsManual !== true)
             ) {
                 const lang = await getLanguage();
-                sendResponse({ error: t("noValidReloginSessionError", {}, lang) });
+                sendResponse({ error: t("noValidReloginSessionError", {}, lang), code: "NO_SESSION" });
                 return;
             }
             sendResponse({
@@ -2307,12 +2327,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
                     "autoReloginMall",
                     "autoReloginAccountId",
                 ]);
-            let origin;
-            try {
-                origin = new URL(sender.url || "").origin;
-            } catch {
-                origin = "";
-            }
+            const origin = getSenderOrigin(sender);
             const lang = await getLanguage();
             if (
                 !STORE_CONFIG[autoReloginMall] ||
@@ -2557,13 +2572,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
     if (msg.type === "surveyCsrf") {
         (async () => {
-            let origin;
-            try {
-                origin = new URL(sender.url || "").origin;
-            } catch {
-                origin = "";
-            }
-            if (origin !== "https://q.lilithgame.com") {
+            const origin = getSenderOrigin(sender);
+            if (origin !== "https://q.lilithgame.com" || sender.frameId !== 0 || !sender.tab?.id) {
                 const lang = await getLanguage();
                 throw new Error(t("invalidSurveySourceError", {}, lang));
             }

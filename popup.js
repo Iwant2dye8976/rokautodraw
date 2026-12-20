@@ -1014,6 +1014,7 @@ async function fetchAndRender(mall) {
 
 async function openCharacterHistory(roleId, roleName) {
     const mall = getSelectedMall();
+    const viewVersion = accountViewVersion;
     showHistoryLoading(roleName);
     try {
         const res = await chrome.runtime.sendMessage({
@@ -1022,12 +1023,14 @@ async function openCharacterHistory(roleId, roleName) {
             mall,
             accountId: getSelectedAccountId(),
         });
+        if (viewVersion !== accountViewVersion) return;
         if (res?.error || !res?.character || !res?.history) {
             showHistoryError(res?.error || tr("invalidHistoryResponse"));
             return;
         }
         showHistory(res.character, res.history);
     } catch (err) {
+        if (viewVersion !== accountViewVersion) return;
         showHistoryError(err.message);
     }
 }
@@ -3253,21 +3256,20 @@ async function renderRewardTotals() {
     const weeklyPodium = document.getElementById("weeklyPodium");
     const shareBtn = document.getElementById("shareLeaderboardBtn");
     const mode = getRewardStatsMode();
-    const allStorage = await chrome.storage.local.get(null);
-    const data = allStorage;
+    const data = await chrome.storage.local.get(["rewardTotals", "weeklyStats", "storeAccounts", "rewardIcons"]);
     const currentWeek = getCurrentWeekKey();
     const isCurrentWeekStats = data.weeklyStats?.weekKey === currentWeek;
 
-    const roleAvatarMap = {};
-    for (const [key, val] of Object.entries(allStorage)) {
-        if (key.endsWith("_roles") && Array.isArray(val)) {
-            for (const r of val) {
-                if (r?.roleId && r?.avatar) {
-                    roleAvatarMap[String(r.roleId)] = r.avatar;
-                }
-            }
+    const roleKeys = ["plutomall_roles", "lilithstore_roles"];
+    for (const mall of ["plutomall", "lilithstore"]) {
+        const accounts = Array.isArray(data.storeAccounts?.[mall]) ? data.storeAccounts[mall] : [];
+        for (const acc of accounts) {
+            if (acc?.id) roleKeys.push(accountStorageKey(mall, acc.id, "roles"));
         }
     }
+    const rolesStorage = roleKeys.length > 0 ? await chrome.storage.local.get(roleKeys) : {};
+
+    const roleAvatarMap = buildRoleAvatarMap(rolesStorage);
 
     const rawTotals = mode === "weekly"
         ? (isCurrentWeekStats ? (data.weeklyStats?.rewardTotals || {}) : {})
