@@ -113,13 +113,32 @@
     <!-- Update Available Banner -->
     <section id="updateBanner" class="update-banner" style="display: none" role="region" aria-live="polite">
       <div class="update-banner-head">
-        <strong id="updateBannerTitle" class="update-banner-title"></strong>
+        <span class="update-banner-icon" aria-hidden="true">
+          <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8"
+            stroke-linecap="round" stroke-linejoin="round">
+            <path d="M8 12.5V3.5" />
+            <path d="M4.25 7.25L8 3.5l3.75 3.75" />
+          </svg>
+        </span>
+        <div class="update-banner-meta">
+          <strong id="updateBannerTitle" class="update-banner-title"></strong>
+          <div class="update-banner-versions">
+            <span id="updateBannerFrom" class="update-version-old"></span>
+            <span class="update-version-arrow" aria-hidden="true">→</span>
+            <span id="updateBannerTo" class="update-version-new"></span>
+          </div>
+        </div>
         <div class="update-banner-actions">
-          <button type="button" id="updateDownloadBtn" class="btn-primary-outline update-btn-sm" data-i18n="updateDownloadBtn">Download</button>
-          <button type="button" id="updateDismissBtn" class="btn-ghost update-btn-sm" data-i18n="updateDismissBtn">Dismiss</button>
+          <button type="button" id="updateDownloadBtn" class="update-download-btn" data-i18n="updateDownloadBtn">Download</button>
+          <button type="button" id="updateDismissBtn" class="update-dismiss-btn" data-i18n-title="updateDismissBtn" data-i18n-aria-label="updateDismissBtn" title="Dismiss" aria-label="Dismiss">
+            <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8"
+              stroke-linecap="round" aria-hidden="true">
+              <path d="M4.5 4.5l7 7M11.5 4.5l-7 7" />
+            </svg>
+          </button>
         </div>
       </div>
-      <p id="updateBannerBody" class="update-banner-body"></p>
+      <p id="updateBannerBody" class="update-banner-body" style="display: none"></p>
     </section>
     <!-- TAB 1: DRAW DECK (DEFAULT) -->
     <section class="tab-panel" id="tabPanelDraw" data-tab-panel="draw" role="tabpanel" aria-labelledby="navTabDraw">

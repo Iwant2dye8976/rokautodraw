@@ -3383,14 +3383,22 @@ if (drawAllBtn) {
             return;
         }
         const titleEl = document.getElementById("updateBannerTitle");
+        const fromEl = document.getElementById("updateBannerFrom");
+        const toEl = document.getElementById("updateBannerTo");
         const bodyEl = document.getElementById("updateBannerBody");
         if (titleEl) {
-            titleEl.textContent = t("updateAvailableTitle", { version: updateCache.version }, getLang());
+            titleEl.textContent = t("updateAvailableShort", {}, getLang());
+        }
+        if (fromEl) {
+            fromEl.textContent = `v${currentVersion}`;
+        }
+        if (toEl) {
+            toEl.textContent = `v${updateCache.version}`;
         }
         if (bodyEl) {
-            const notes = (updateCache.body || "").trim();
-            bodyEl.textContent = notes.length > 220 ? `${notes.slice(0, 220)}…` : notes;
-            bodyEl.style.display = notes ? "block" : "none";
+            const notes = formatReleaseSummary(updateCache.body || "", 160);
+            bodyEl.textContent = notes;
+            bodyEl.style.display = notes ? "-webkit-box" : "none";
         }
         banner.dataset.htmlUrl = updateCache.htmlUrl || "";
         banner.dataset.version = updateCache.version;

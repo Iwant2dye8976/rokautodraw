@@ -71,6 +71,7 @@ const {
     normalizeTranslatedRewards,
     TRANSLATIONS,
     t,
+    formatReleaseSummary,
 } = require("./utils.js");
 
 // --- 1. isJwtExpired & getJwtExp ---
@@ -1484,4 +1485,17 @@ test("computeLeaderboardLayout and drawLeaderboardCard render without throwing",
         createLinearGradient: () => ({ addColorStop: noop }),
     };
     assert.doesNotThrow(() => drawLeaderboardCard(mockCtx, layout, "2026-12-25", "en"));
+});
+
+test("formatReleaseSummary strips markdown noise and Full Changelog URLs", () => {
+    assert.equal(
+        formatReleaseSummary("**Full Changelog**: https://github.com/org/repo/compare/v1.6.9...v1.6.25"),
+        ""
+    );
+    assert.equal(
+        formatReleaseSummary("## What's Changed\n- Fixed **CORS** issue in `background.js`\n**Full Changelog**: https://github.com/org/repo/compare/v1...v2"),
+        "What's Changed\n• Fixed CORS issue in background.js"
+    );
+    assert.equal(formatReleaseSummary(""), "");
+    assert.equal(formatReleaseSummary(null), "");
 });

@@ -507,6 +507,7 @@ const TRANSLATIONS = {
 
         // Updater
         updateAvailableTitle: "Update available: v{version}",
+        updateAvailableShort: "Update available",
         updateDownloadBtn: "Download",
         updateDismissBtn: "Dismiss",
         updateTitle: "Updates",
@@ -956,6 +957,7 @@ const TRANSLATIONS = {
 
         // Updater
         updateAvailableTitle: "Có bản cập nhật mới: v{version}",
+        updateAvailableShort: "Có bản cập nhật mới",
         updateDownloadBtn: "Tải xuống",
         updateDismissBtn: "Bỏ qua",
         updateTitle: "Cập nhật",
@@ -2343,6 +2345,26 @@ function shouldCheckForUpdates(lastCheckedAt, intervalHours = DEFAULT_UPDATE_CHE
     return now - Number(lastCheckedAt) >= hours * 3600 * 1000;
 }
 
+function formatReleaseSummary(rawBody, maxLen = 160) {
+    if (!rawBody || typeof rawBody !== "string") return "";
+    const lines = rawBody
+        .split(/\r?\n/)
+        .map(line => line.trim())
+        .filter(line => line && !/^\*{0,2}full changelog\*{0,2}:?\s*https?:\/\//i.test(line))
+        .filter(line => !/^https?:\/\/\S+$/i.test(line))
+        .map(line => line
+            .replace(/^#{1,6}\s+/, "")
+            .replace(/^[-*+]\s+/, "• ")
+            .replace(/\*\*(.*?)\*\*/g, "$1")
+            .replace(/`([^`]+)`/g, "$1")
+            .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+            .trim()
+        )
+        .filter(Boolean);
+    const text = lines.join("\n");
+    return text.length > maxLen ? `${text.slice(0, maxLen).trimEnd()}…` : text;
+}
+
 function buildRoleAvatarMap(storageObj) {
     const map = {};
     if (!storageObj || typeof storageObj !== "object") return map;
@@ -2374,6 +2396,6 @@ if (typeof module !== "undefined") {
         REWARDS_BY_ID, getRewardNameById, getRewardIdByName, translateRewardName, normalizeTranslatedRewards,
         TRANSLATIONS, t,
         GITHUB_RELEASE_API_URL, DEFAULT_UPDATE_CHECK_INTERVAL_HOURS,
-        compareVersions, parseGitHubRelease, shouldCheckForUpdates,
+        compareVersions, parseGitHubRelease, shouldCheckForUpdates, formatReleaseSummary,
     };
 }
