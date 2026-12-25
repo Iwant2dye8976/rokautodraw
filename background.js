@@ -5,6 +5,7 @@ const activeDraws = new Set();
 const activeRelogins = new Set();
 const activeReloginRefreshes = new Set();
 const activeReloginAccountChecks = new Set();
+const activeWebpayRoleFetches = new Set();
 
 function getSenderOrigin(sender) {
     try {
@@ -147,301 +148,87 @@ async function sendWebhookMessage(text, discordPayload = null) {
     }
 }
 
-function drawOffscreenRoundRect(ctx, x, y, w, h, r) {
-    if (typeof ctx.roundRect === "function") {
-        ctx.beginPath();
-        ctx.roundRect(x, y, w, h, r);
-        return;
+async function fetchBitmapWithTimeout(avatarUrl, timeoutMs = 5000) {
+    if (!isHttpUrl(avatarUrl) || typeof createImageBitmap !== "function") return null;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+        const res = await fetch(avatarUrl, { signal: controller.signal });
+        if (!res || !res.ok) return null;
+        const imgBlob = await res.blob();
+        return await createImageBitmap(imgBlob);
+    } catch {
+        return null;
+    } finally {
+        clearTimeout(timer);
     }
-    ctx.beginPath();
-    ctx.moveTo(x + r, y);
-    ctx.arcTo(x + w, y, x + w, y + h, r);
-    ctx.arcTo(x + w, y + h, x, y + h, r);
-    ctx.arcTo(x, y + h, x, y, r);
-    ctx.arcTo(x, y, x + w, y, r);
-    ctx.closePath();
 }
 
 async function renderPodiumBlobOffscreen(ranked, weekKey, lang, roleAvatarMap = {}) {
     if (typeof OffscreenCanvas === "undefined") return null;
-    const top3 = ranked.slice(0, 3);
-    const runnersUp = ranked.slice(3, 8);
-
-    const dpr = 2;
-    const baseW = 680;
-    const headerH = 104;
-    const podiumH = top3.length > 0 ? 275 : 80;
-    const runnersH = runnersUp.length > 0 ? 46 + (runnersUp.length * 44) : 0;
-    const footerH = 50;
-    const baseH = headerH + podiumH + runnersH + footerH;
-
-    const canvas = new OffscreenCanvas(baseW * dpr, baseH * dpr);
+    const layout = computeLeaderboardLayout(ranked);
+    const canvas = new OffscreenCanvas(layout.baseW * layout.dpr, layout.baseH * layout.dpr);
     const ctx = canvas.getContext("2d");
-    ctx.scale(dpr, dpr);
 
-    // Background
-    ctx.fillStyle = "#181715";
-    ctx.fillRect(0, 0, baseW, baseH);
+    const slotAvatars = await Promise.all(layout.slots.map(slot => {
+        const avatarUrl = slot.char.avatar || roleAvatarMap[String(slot.char.roleId)] || "";
+        return fetchBitmapWithTimeout(avatarUrl);
+    }));
 
-    const glow = ctx.createRadialGradient(baseW / 2, 40, 20, baseW / 2, 40, 340);
-    glow.addColorStop(0, "rgba(204, 120, 92, 0.14)");
-    glow.addColorStop(1, "rgba(24, 23, 21, 0)");
-    ctx.fillStyle = glow;
-    ctx.fillRect(0, 0, baseW, baseH);
-
-    ctx.strokeStyle = "#2d2a26";
-    ctx.lineWidth = 1;
-    drawOffscreenRoundRect(ctx, 1, 1, baseW - 2, baseH - 2, 12);
-    ctx.stroke();
-
-    // Header
-    ctx.fillStyle = "#252320";
-    drawOffscreenRoundRect(ctx, 28, 22, 120, 22, 11);
-    ctx.fill();
-    ctx.strokeStyle = "#3d3a35";
-    drawOffscreenRoundRect(ctx, 28, 22, 120, 22, 11);
-    ctx.stroke();
-
-    ctx.fillStyle = "#cc785c";
-    ctx.font = "bold 9px monospace";
-    ctx.textAlign = "center";
-    ctx.textBaseline = "middle";
-    ctx.fillText("ROK WEEKLY AUTO", 88, 33);
-
-    ctx.textAlign = "left";
-    ctx.textBaseline = "alphabetic";
-    ctx.fillStyle = "#faf9f5";
-    ctx.font = "bold 20px sans-serif";
-    const titleText = t("shareModalTitle", {}, lang) || "Weekly Luck Leaderboard";
-    ctx.fillText(titleText, 28, 70);
-
-    ctx.fillStyle = "#a09d96";
-    ctx.font = "12px sans-serif";
-    const metaText = `Week: ${weekKey} • ${t("leaderboardMeta", {}, lang) || "Resets Friday 00:05 UTC"}`;
-    ctx.fillText(metaText, 28, 88);
-
-    ctx.strokeStyle = "#282623";
-    ctx.beginPath();
-    ctx.moveTo(28, 102);
-    ctx.lineTo(baseW - 28, 102);
-    ctx.stroke();
-
-    let curY = 115;
-
-    // Podium
-    if (top3.length > 0) {
-        const slots = [];
-        if (top3.length >= 2) slots.push({ rank: 2, char: top3[1] });
-        if (top3.length >= 1) slots.push({ rank: 1, char: top3[0] });
-        if (top3.length >= 3) slots.push({ rank: 3, char: top3[2] });
-
-        const colW = 180;
-        const gap = 20;
-        const totalPodiumW = (slots.length * colW) + ((slots.length - 1) * gap);
-        const startX = (baseW - totalPodiumW) / 2;
-
-        const rankColors = {
-            1: { main: "#d97706", grad1: "rgba(217, 119, 6, 0.28)", grad2: "rgba(37, 35, 32, 0.95)", border: "#d97706", height: 86 },
-            2: { main: "#94a3b8", grad1: "rgba(148, 163, 184, 0.22)", grad2: "rgba(37, 35, 32, 0.95)", border: "#64748b", height: 68 },
-            3: { main: "#cc785c", grad1: "rgba(204, 120, 92, 0.22)", grad2: "rgba(37, 35, 32, 0.95)", border: "#a9583e", height: 54 }
-        };
-
-        const podiumBaseline = curY + 248;
-
-        const slotBitmaps = await Promise.all(slots.map(async (slot) => {
-            const avatarUrl = slot.char.avatar || roleAvatarMap[String(slot.char.roleId)] || "";
-            if (!avatarUrl || typeof createImageBitmap !== "function") return null;
-            try {
-                const res = await fetch(avatarUrl);
-                if (!res || !res.ok) return null;
-                const imgBlob = await res.blob();
-                return await createImageBitmap(imgBlob);
-            } catch {
-                return null;
-            }
-        }));
-
-        for (let i = 0; i < slots.length; i++) {
-            const slot = slots[i];
-            const cfg = rankColors[slot.rank];
-            const x = startX + (i * (colW + gap));
-            const pTop = podiumBaseline - cfg.height;
-
-            const pedGrad = ctx.createLinearGradient(x, pTop, x, podiumBaseline);
-            pedGrad.addColorStop(0, cfg.grad1);
-            pedGrad.addColorStop(1, cfg.grad2);
-            ctx.fillStyle = pedGrad;
-            drawOffscreenRoundRect(ctx, x, pTop, colW, cfg.height, 8);
-            ctx.fill();
-            ctx.strokeStyle = cfg.border;
-            ctx.lineWidth = 1.2;
-            drawOffscreenRoundRect(ctx, x, pTop, colW, cfg.height, 8);
-            ctx.stroke();
-
-            const topRewards = getTopCharacterRewards(slot.char.rewards, 3);
-            if (topRewards.length > 0) {
-                const rewStr = topRewards.map(r => `x${r.count} ${translateRewardName(r.name, lang)}`).join(" • ");
-                ctx.fillStyle = "#e8e0d2";
-                ctx.font = "9.5px sans-serif";
-                ctx.textAlign = "center";
-                ctx.textBaseline = "alphabetic";
-                ctx.fillText(rewStr.length > 28 ? rewStr.slice(0, 26) + "…" : rewStr, x + (colW / 2), pTop + 22);
-            }
-
-            const pillW = 82;
-            const pillH = 19;
-            const pillX = x + ((colW - pillW) / 2);
-            const pillY = podiumBaseline - 25;
-            ctx.fillStyle = "#181715";
-            drawOffscreenRoundRect(ctx, pillX, pillY, pillW, pillH, 9.5);
-            ctx.fill();
-            ctx.strokeStyle = cfg.border;
-            ctx.lineWidth = 1;
-            drawOffscreenRoundRect(ctx, pillX, pillY, pillW, pillH, 9.5);
-            ctx.stroke();
-
-            ctx.fillStyle = cfg.main;
-            ctx.font = "bold 10px monospace";
-            ctx.textAlign = "center";
-            ctx.textBaseline = "middle";
-            ctx.fillText(`${Number(slot.char.score).toLocaleString()} pts`, x + (colW / 2), pillY + 9.5);
-
-            const avatarR = slot.rank === 1 ? 26 : 22;
-            const avatarX = x + (colW / 2);
-            const avatarY = pTop - 44 - avatarR;
-
-            ctx.fillStyle = cfg.main;
-            ctx.font = `bold ${slot.rank === 1 ? 16 : 14}px sans-serif`;
-            ctx.textAlign = "center";
-            ctx.textBaseline = "middle";
-            ctx.fillText(slot.rank === 1 ? "👑" : (slot.rank === 2 ? "🥈" : "🥉"), avatarX, avatarY - avatarR - 11);
-
-            ctx.beginPath();
-            ctx.arc(avatarX, avatarY, avatarR + 2.5, 0, Math.PI * 2);
-            ctx.fillStyle = cfg.main;
-            ctx.fill();
-
-            ctx.beginPath();
-            ctx.arc(avatarX, avatarY, avatarR, 0, Math.PI * 2);
-            ctx.fillStyle = "#252320";
-            ctx.fill();
-
-            const bitmap = slotBitmaps[i];
-            if (bitmap) {
-                ctx.save();
-                ctx.beginPath();
-                ctx.arc(avatarX, avatarY, avatarR, 0, Math.PI * 2);
-                ctx.clip();
-                ctx.drawImage(bitmap, avatarX - avatarR, avatarY - avatarR, avatarR * 2, avatarR * 2);
-                ctx.restore();
-                bitmap.close();
-            } else {
-                const initials = getInitials(slot.char.name);
-                ctx.fillStyle = "#faf9f5";
-                ctx.font = `bold ${slot.rank === 1 ? 16 : 13}px sans-serif`;
-                ctx.textAlign = "center";
-                ctx.textBaseline = "middle";
-                ctx.fillText(initials, avatarX, avatarY);
-            }
-
-            ctx.fillStyle = cfg.main;
-            drawOffscreenRoundRect(ctx, avatarX - 14, avatarY + avatarR - 7, 28, 15, 7.5);
-            ctx.fill();
-            ctx.fillStyle = "#ffffff";
-            ctx.font = "bold 9.5px monospace";
-            ctx.textAlign = "center";
-            ctx.textBaseline = "middle";
-            ctx.fillText(`#${slot.rank}`, avatarX, avatarY + avatarR + 0.5);
-
-            ctx.fillStyle = "#faf9f5";
-            ctx.font = "bold 12px sans-serif";
-            ctx.textAlign = "center";
-            ctx.textBaseline = "middle";
-            const cName = slot.char.name || slot.char.roleId;
-            const cNameTrunc = cName.length > 18 ? cName.slice(0, 16) + "…" : cName;
-            ctx.fillText(cNameTrunc, avatarX, pTop - 22);
-
-            const svrStr = slot.char.svrId ? `#${slot.char.svrId}` : "";
-            if (svrStr) {
-                ctx.fillStyle = "#a09d96";
-                ctx.font = "10px sans-serif";
-                ctx.fillText(svrStr, avatarX, pTop - 9);
-            }
-        }
-        curY = podiumBaseline + 16;
-    }
-
-    // Runners Up
-    if (runnersUp.length > 0) {
-        ctx.textAlign = "left";
-        ctx.fillStyle = "#a09d96";
-        ctx.font = "bold 11px sans-serif";
-        const runnersTitle = t("runnersUp", {}, lang) || "RUNNERS-UP";
-        ctx.fillText(runnersTitle.toUpperCase(), 32, curY + 14);
-        curY += 24;
-
-        runnersUp.forEach((runner, idx) => {
-            const rankNum = idx + 4;
-            const rowX = 28;
-            const rowW = baseW - 56;
-            const rowH = 36;
-
-            ctx.fillStyle = "#1f1e1b";
-            drawOffscreenRoundRect(ctx, rowX, curY, rowW, rowH, 6);
-            ctx.fill();
-            ctx.strokeStyle = "#2d2a26";
-            ctx.lineWidth = 1;
-            drawOffscreenRoundRect(ctx, rowX, curY, rowW, rowH, 6);
-            ctx.stroke();
-
-            ctx.fillStyle = "#cc785c";
-            ctx.font = "bold 11px monospace";
-            ctx.textAlign = "left";
-            ctx.fillText(`#${rankNum}`, rowX + 12, curY + 22);
-
-            ctx.fillStyle = "#faf9f5";
-            ctx.font = "bold 11px sans-serif";
-            const svrText = runner.svrId ? ` (#${runner.svrId})` : "";
-            const fullName = `${runner.name || runner.roleId}${svrText}`;
-            ctx.fillText(fullName.length > 25 ? fullName.slice(0, 23) + "…" : fullName, rowX + 44, curY + 22);
-
-            const topRew = getTopCharacterRewards(runner.rewards, 2);
-            if (topRew.length > 0) {
-                const rewStr = topRew.map(r => `x${r.count} ${translateRewardName(r.name, lang)}`).join(", ");
-                ctx.fillStyle = "#8e8b82";
-                ctx.font = "10px sans-serif";
-                ctx.fillText(rewStr.length > 30 ? rewStr.slice(0, 28) + "…" : rewStr, rowX + 240, curY + 22);
-            }
-
-            ctx.fillStyle = "#252320";
-            drawOffscreenRoundRect(ctx, rowX + rowW - 84, curY + 7, 72, 22, 11);
-            ctx.fill();
-            ctx.fillStyle = "#cc785c";
-            ctx.font = "bold 10.5px monospace";
-            ctx.textAlign = "center";
-            ctx.fillText(`${Number(runner.score).toLocaleString()} pts`, rowX + rowW - 48, curY + 22);
-
-            curY += rowH + 6;
-        });
-    }
-
-    // Footer
-    ctx.strokeStyle = "#282623";
-    ctx.beginPath();
-    ctx.moveTo(28, baseH - 36);
-    ctx.lineTo(baseW - 28, baseH - 36);
-    ctx.stroke();
-
-    ctx.textAlign = "left";
-    ctx.fillStyle = "#6c6a64";
-    ctx.font = "10px sans-serif";
-    ctx.fillText("Rise of Kingdoms Weekly Auto • https://github.com/Iwant2dye8976/rokautodraw", 28, baseH - 18);
-
-    ctx.textAlign = "right";
-    const dateStr = new Date().toISOString().slice(0, 10);
-    ctx.fillText(dateStr, baseW - 28, baseH - 18);
-
+    drawLeaderboardCard(ctx, layout, weekKey, lang, { slotAvatars, closeAvatars: true });
     return await canvas.convertToBlob({ type: "image/png" });
+}
+
+async function postLeaderboardImageWebhook(target, blob, weekKey, title, caption) {
+    const buildRequest = () => {
+        if (target.type === "discord") {
+            const formData = new FormData();
+            formData.append("files[0]", blob, "leaderboard.png");
+            formData.append("payload_json", JSON.stringify(buildDiscordImagePayload(title, caption)));
+            return { url: target.url, body: formData };
+        }
+        const photoUrl = getWebhookPhotoEndpoint(target.url);
+        const urlObj = new URL(photoUrl);
+        const chatId = urlObj.searchParams.get("chat_id");
+        const formData = new FormData();
+        if (chatId) formData.append("chat_id", chatId);
+        formData.append("photo", blob, `rok-leaderboard-${weekKey}.png`);
+        formData.append("caption", `${title}\n${caption}`);
+        return { url: photoUrl, body: formData };
+    };
+
+    const req = buildRequest();
+    let res = await fetch(req.url, { method: "POST", body: req.body });
+    if (!res.ok && res.status === 429) {
+        const retryAfterSec = Number(res.headers?.get("Retry-After")) || 2;
+        await new Promise(r => setTimeout(r, Math.min(Math.max(retryAfterSec, 1) * 1000, 5000)));
+        const retryReq = buildRequest();
+        res = await fetch(retryReq.url, { method: "POST", body: retryReq.body });
+    }
+    if (!res.ok) {
+        let detail = "";
+        try {
+            const errData = await res.json();
+            detail = errData?.message || errData?.description || "";
+        } catch {}
+        throw new Error(`HTTP ${res.status}${detail ? `: ${detail}` : ""}`);
+    }
+    return true;
+}
+
+async function sendLeaderboardImageToTargets(targets, blob, weekKey, title, caption) {
+    let successCount = 0;
+    const errors = [];
+    for (const target of targets) {
+        try {
+            await postLeaderboardImageWebhook(target, blob, weekKey, title, caption);
+            successCount++;
+        } catch (err) {
+            console.warn("[LilithDraw] Leaderboard webhook send failed:", target.url, err);
+            errors.push(err.message);
+        }
+    }
+    return { successCount, errors };
 }
 
 async function maybeSendAutoLeaderboardWebhook() {
@@ -522,64 +309,30 @@ async function maybeSendAutoLeaderboardWebhook() {
             return;
         }
 
-        const targets = [];
-        const sendDiscord = autoLeaderboardDiscord !== false;
-        const sendTelegram = autoLeaderboardTelegram !== false;
-
-        const discordUrls = [
-            ...parseWebhookUrls(discordWebhookUrl),
-            ...parseWebhookUrls(webhookUrl).filter(u => u.includes("discord.com") || u.includes("discordapp.com")),
-        ];
-        const uniqueDiscordUrls = [...new Set(discordUrls)];
-
-        const telegramUrls = [
-            ...parseWebhookUrls(telegramWebhookUrl),
-            ...parseWebhookUrls(webhookUrl).filter(u => u.includes("api.telegram.org")),
-        ];
-        const uniqueTelegramUrls = [...new Set(telegramUrls)];
-
-        if (sendDiscord && (discordWebhookEnabled || autoLeaderboardWebhookEnabled)) {
-            for (const url of uniqueDiscordUrls) {
-                targets.push({ type: "discord", url });
+        const targets = collectLeaderboardWebhookTargets(
+            {
+                discordWebhookEnabled,
+                discordWebhookUrl,
+                telegramWebhookEnabled,
+                telegramWebhookUrl,
+                webhookEnabled,
+                webhookUrl,
+            },
+            {
+                sendDiscord: autoLeaderboardDiscord !== false,
+                sendTelegram: autoLeaderboardTelegram !== false,
+                requireChannelEnabled: true,
             }
-        }
-        if (sendTelegram && (telegramWebhookEnabled || autoLeaderboardWebhookEnabled)) {
-            for (const url of uniqueTelegramUrls) {
-                targets.push({ type: "telegram", url });
-            }
-        }
+        );
 
         if (targets.length === 0) {
             console.log("[LilithDraw] No webhook targets configured for auto leaderboard");
             return;
         }
 
-        let sentSuccess = false;
-        for (const target of targets) {
-            try {
-                if (target.type === "discord") {
-                    const formData = new FormData();
-                    formData.append("files[0]", blob, "leaderboard.png");
-                    formData.append("payload_json", JSON.stringify(buildDiscordImagePayload(title, caption)));
-                    const res = await fetch(target.url, { method: "POST", body: formData });
-                    if (res && res.ok) sentSuccess = true;
-                } else if (target.type === "telegram") {
-                    const photoUrl = getWebhookPhotoEndpoint(target.url);
-                    const urlObj = new URL(photoUrl);
-                    const chatId = urlObj.searchParams.get("chat_id");
-                    const formData = new FormData();
-                    if (chatId) formData.append("chat_id", chatId);
-                    formData.append("photo", blob, `rok-leaderboard-${currentWeek}.png`);
-                    formData.append("caption", `${title}\n${caption}`);
-                    const res = await fetch(photoUrl, { method: "POST", body: formData });
-                    if (res && res.ok) sentSuccess = true;
-                }
-            } catch (err) {
-                console.warn("[LilithDraw] Auto leaderboard webhook send failed:", target.url, err);
-            }
-        }
+        const { successCount } = await sendLeaderboardImageToTargets(targets, blob, currentWeek, title, caption);
 
-        if (sentSuccess) {
+        if (successCount > 0) {
             await chrome.storage.local.set({ lastLeaderboardSentWeekKey: currentWeek });
             console.log(`[LilithDraw] Auto leaderboard webhook successfully sent for week ${currentWeek}`);
         }
@@ -608,22 +361,7 @@ async function getStoreAccounts(mall) {
 
 async function getStoreAccount(mall, accountId) {
     const accounts = await getStoreAccounts(mall);
-    const account = accounts.find(item => item.id === accountId);
-    if (account) return account;
-    if (accountId === "legacy") {
-        const values = await chrome.storage.local.get([
-            `${mall}Username`,
-            `${mall}Password`,
-        ]);
-        if (values[`${mall}Username`] || values[`${mall}Password`]) {
-            return {
-                id: "legacy",
-                username: values[`${mall}Username`] || "",
-                password: values[`${mall}Password`] || "",
-            };
-        }
-    }
-    return null;
+    return accounts.find(item => item.id === accountId) || null;
 }
 
 const RELOGIN_SEQUENCE_KEYS = [
@@ -735,6 +473,8 @@ async function getCurrentMall() {
 async function getStoreData(mall, accountId) {
     const keys = [
         ask(mall, accountId, "token"),
+        ask(mall, accountId, "webpayToken"),
+        ask(mall, accountId, "webpayTokenTimestamp"),
         ask(mall, accountId, "roles"),
         ask(mall, accountId, "drawsLeft"),
         ask(mall, accountId, "lastCheck"),
@@ -745,6 +485,8 @@ async function getStoreData(mall, accountId) {
     const data = await chrome.storage.local.get(keys);
     return {
         token: data[ask(mall, accountId, "token")] ?? null,
+        webpayToken: data[ask(mall, accountId, "webpayToken")] ?? null,
+        webpayTokenTimestamp: data[ask(mall, accountId, "webpayTokenTimestamp")] ?? null,
         roles: data[ask(mall, accountId, "roles")] ?? [],
         drawsLeft: data[ask(mall, accountId, "drawsLeft")] ?? null,
         lastCheck: data[ask(mall, accountId, "lastCheck")] ?? null,
@@ -847,6 +589,10 @@ async function fetchJson(url, options = {}, accountId, retries = 1) {
         if (rawCode !== undefined && rawCode !== null) {
             const numericCode = Number(rawCode);
             if (Number.isFinite(numericCode) && numericCode !== 0 && numericCode !== 200) {
+                if (isRateLimitResponse(json) && retries > 0) {
+                    await new Promise(r => setTimeout(r, 2500));
+                    return fetchJson(url, options, accountId, retries - 1);
+                }
                 const lang = await getLanguage();
                 const error = new Error(json?.msg || json?.message || t("apiHttpError", { status: numericCode }, lang));
                 error.code = numericCode;
@@ -979,18 +725,33 @@ async function openReloginWindow(mall, accountId, isManual = false) {
     }
 }
 
-function getAppIdentifiers(data, lang = DEFAULT_LANGUAGE) {
+function getAppIdentifiers(data, lang = DEFAULT_LANGUAGE, mall = null) {
     const appUid = Number(data.appUid);
-    const appId = Number(data.appId);
+    const rawAppId = Number(data.appId);
+    const defaultAppId = mall ? Number(STORE_CONFIG[mall]?.defaultAppId) : NaN;
+    const appId = (Number.isFinite(rawAppId) && rawAppId > 0) ? rawAppId : defaultAppId;
     if (!Number.isFinite(appUid) || appUid <= 0 || !Number.isFinite(appId) || appId <= 0) {
         throw new Error(t("missingAppIdentifiersError", {}, lang));
     }
     return { appUid, appId };
 }
 
+function getPrimaryTokenForMall(mall, storeData) {
+    if (STORE_CONFIG[mall]?.cardsApiUrl) {
+        return storeData?.webpayToken || null;
+    }
+    return storeData?.token || null;
+}
+
 function detectMallFromUrl(url) {
+    if (!url || typeof url !== "string") return null;
     for (const [mall, config] of Object.entries(STORE_CONFIG)) {
-        if (url.includes(config.pageId)) return mall;
+        if (config.pageId && url.includes(config.pageId)) return mall;
+        if (config.drawApiUrl) {
+            try {
+                if (new URL(url).origin === new URL(config.drawApiUrl).origin) return mall;
+            } catch {}
+        }
     }
     return null;
 }
@@ -1098,6 +859,131 @@ chrome.webRequest.onSendHeaders.addListener(
     ["requestHeaders", "extraHeaders"]
 );
 
+chrome.webRequest.onSendHeaders.addListener(
+    async (details) => {
+        if (details.tabId < 0) return;
+
+        const tokenHeader = details.requestHeaders?.find(
+            h => h.name?.toLowerCase() === "token"
+        );
+        if (!tokenHeader?.value) return;
+
+        const payload = parseJwtPayload(tokenHeader.value);
+        if (payload?.client_id !== "gamepay_lglo") return;
+
+        let tab;
+        try {
+            tab = await chrome.tabs.get(details.tabId);
+        } catch {
+            return;
+        }
+        let tabUrlObj;
+        try {
+            tabUrlObj = tab?.url ? new URL(tab.url) : null;
+        } catch {
+            tabUrlObj = null;
+        }
+        if (!tabUrlObj || !isReloginStoreUrl(tabUrlObj, "plutomall")) return;
+
+        try {
+            const session = await chrome.storage.session.get([
+                "autoReloginTabId",
+                "autoReloginMall",
+                "autoReloginAccountId",
+                "autoReloginStartedAt",
+                "autoReloginReadyAt",
+                "autoReloginAccountSwitch",
+            ]);
+            const isReloginTab = details.tabId === session.autoReloginTabId && session.autoReloginMall === "plutomall";
+            let accountId = isReloginTab ? session.autoReloginAccountId : undefined;
+
+            if (isReloginTab && accountId) {
+                const targetAccount = await getStoreAccount("plutomall", accountId);
+                if (!doesJwtAccountMatch(tokenHeader.value, targetAccount?.username)) {
+                    console.log(`[LilithDraw][plutomall] Ignoring pre-switch webpay token for different account during relogin`);
+                    return;
+                }
+            }
+
+            if (!accountId) {
+                const { activeAccountIds = {}, storeAccounts = {} } = await chrome.storage.local.get(["activeAccountIds", "storeAccounts"]);
+                const accounts = Array.isArray(storeAccounts.plutomall) ? storeAccounts.plutomall : [];
+                const payloadEmail = typeof payload.account === "string" ? payload.account.trim().toLowerCase() : "";
+                if (payloadEmail && accounts.length > 0) {
+                    const matchingAcc = accounts.find(a => String(a.username || "").trim().toLowerCase() === payloadEmail);
+                    if (matchingAcc) {
+                        accountId = matchingAcc.id;
+                        if (activeAccountIds.plutomall !== accountId) {
+                            await chrome.storage.local.set({
+                                activeAccountIds: { ...activeAccountIds, plutomall: accountId },
+                            });
+                        }
+                    }
+                }
+                if (!accountId) {
+                    accountId = activeAccountIds.plutomall || undefined;
+                }
+            }
+
+            const existing = await getStoreData("plutomall", accountId);
+            const isNewToken = existing.webpayToken !== tokenHeader.value;
+            const needsFreshTimestamp = isReloginTab && !isReloginTokenFresh(
+                existing.webpayTokenTimestamp,
+                session.autoReloginStartedAt,
+                session.autoReloginReadyAt,
+                session.autoReloginAccountSwitch === true
+            );
+            let urlAppUid = null;
+            let urlAppId = null;
+            try {
+                const urlObj = new URL(details.url);
+                urlAppUid = urlObj.searchParams.get("appUid");
+                urlAppId = urlObj.searchParams.get("appId");
+            } catch {}
+            const storeUpdate = {};
+            if (isNewToken || needsFreshTimestamp) {
+                storeUpdate.webpayToken = tokenHeader.value;
+                storeUpdate.webpayTokenTimestamp = Date.now();
+                storeUpdate.isValidToken = true;
+            }
+            if (urlAppUid && urlAppUid !== existing.appUid) {
+                storeUpdate.appUid = urlAppUid;
+            }
+            if (urlAppId && urlAppId !== existing.appId) {
+                storeUpdate.appId = urlAppId;
+            }
+            if (Object.keys(storeUpdate).length > 0) {
+                await setStoreData("plutomall", storeUpdate, accountId);
+                if (isNewToken) {
+                    console.log(`[LilithDraw][plutomall] Webpay token captured${accountId ? ` for account ${accountId}` : ""}`);
+                }
+            }
+            const hasRoles = Array.isArray(existing.roles) && existing.roles.length > 0;
+            const fetchKey = accountId || "__default__";
+            if (!isReloginTab && (isNewToken || !hasRoles) && !activeWebpayRoleFetches.has(fetchKey)) {
+                activeWebpayRoleFetches.add(fetchKey);
+                void (async () => {
+                    try {
+                        const roles = await getRoles(existing.token, "plutomall", true, accountId);
+                        const afterRoles = await getStoreData("plutomall", accountId);
+                        if (afterRoles.appUid) {
+                            await getTotalDrawsLeft(existing.token, roles, "plutomall", accountId);
+                        }
+                    } catch (roleErr) {
+                        console.warn("[LilithDraw][plutomall] Auto-fetch roles/draws after webpay token capture failed:", roleErr.message);
+                    } finally {
+                        activeWebpayRoleFetches.delete(fetchKey);
+                    }
+                })();
+            }
+        } catch (e) {
+            console.error("[LilithDraw] webpay webRequest error:", e);
+        }
+    },
+    { urls: ["https://global-api.plutomall.com/*"] },
+    ["requestHeaders", "extraHeaders"]
+);
+
 
 
 const UTC_RESET_ALARM = "utcResetCheck";
@@ -1118,10 +1004,12 @@ async function checkAndCatchUpUtcReset() {
         const now = new Date();
         if (isUtcResetMissed(now, utcResetDay, lastUtcResetDate)) {
             const todayStr = getTodayUtcDateString(now);
-            await chrome.storage.local.set({ lastUtcResetDate: todayStr });
             console.log(`[LilithDraw] Catching up missed UTC reset for ${todayStr}`);
-            await autoDrawAllMalls("triggerCatchUpUtc");
-            await maybeSendAutoLeaderboardWebhook();
+            const completed = await autoDrawAllMalls("triggerCatchUpUtc");
+            if (completed) {
+                await chrome.storage.local.set({ lastUtcResetDate: todayStr });
+                await maybeSendAutoLeaderboardWebhook();
+            }
         }
     } catch (e) {
         console.error("[LilithDraw] Could not catch up missed UTC reset:", e);
@@ -1314,11 +1202,16 @@ chrome.storage.onChanged.addListener((changes, areaName) => {
     for (const mall of Object.keys(STORE_CONFIG)) {
         const accountChanges = Object.keys(changes)
             .map(key => {
-                const match = key.match(new RegExp(`^${mall}_account_(.+)_(?:tokenTimestamp|appUid|appId)$`));
+                const match = key.match(new RegExp(`^${mall}_account_(.+)_(?:tokenTimestamp|webpayTokenTimestamp|appUid|appId)$`));
                 return match?.[1];
             })
             .filter(Boolean);
-        if (changes[sk(mall, "tokenTimestamp")] || changes[sk(mall, "appUid")] || changes[sk(mall, "appId")]) {
+        if (
+            changes[sk(mall, "tokenTimestamp")] ||
+            changes[sk(mall, "webpayTokenTimestamp")] ||
+            changes[sk(mall, "appUid")] ||
+            changes[sk(mall, "appId")]
+        ) {
             accountChanges.push(undefined);
         }
         for (const accountId of new Set(accountChanges)) {
@@ -1352,6 +1245,7 @@ async function refreshStoreAfterRelogin(mall, accountId) {
         autoReloginReadyAt,
         autoReloginMall,
         autoReloginAccountId,
+        autoReloginAccountSwitch,
     } = await chrome.storage.session.get([
         "autoReloginTabId",
         "autoReloginStartedAt",
@@ -1359,6 +1253,7 @@ async function refreshStoreAfterRelogin(mall, accountId) {
         "autoReloginReadyAt",
         "autoReloginMall",
         "autoReloginAccountId",
+        "autoReloginAccountSwitch",
     ]);
     if (
         autoReloginMall !== mall ||
@@ -1372,22 +1267,35 @@ async function refreshStoreAfterRelogin(mall, accountId) {
     const data = await chrome.storage.local.get([
         ask(mall, accountId, "token"),
         ask(mall, accountId, "tokenTimestamp"),
+        ask(mall, accountId, "webpayToken"),
+        ask(mall, accountId, "webpayTokenTimestamp"),
         ask(mall, accountId, "appUid"),
         ask(mall, accountId, "appId"),
     ]);
+    const usesWebpay = Boolean(STORE_CONFIG[mall]?.cardsApiUrl);
     const token = data[ask(mall, accountId, "token")];
-    if (
-        !token ||
-        !Number.isFinite(data[ask(mall, accountId, "tokenTimestamp")]) ||
-        data[ask(mall, accountId, "tokenTimestamp")] < autoReloginStartedAt ||
-        !data[ask(mall, accountId, "appUid")] ||
-        !data[ask(mall, accountId, "appId")]
-    ) return;
+    const webpayToken = data[ask(mall, accountId, "webpayToken")];
+    const didSwitch = autoReloginAccountSwitch === true;
+    const freshEvent = Boolean(
+        token &&
+        isReloginTokenFresh(data[ask(mall, accountId, "tokenTimestamp")], autoReloginStartedAt, autoReloginReadyAt, didSwitch) &&
+        data[ask(mall, accountId, "appUid")] &&
+        data[ask(mall, accountId, "appId")]
+    );
+    const freshWebpay = Boolean(
+        usesWebpay &&
+        webpayToken &&
+        isReloginTokenFresh(data[ask(mall, accountId, "webpayTokenTimestamp")], autoReloginStartedAt, autoReloginReadyAt, didSwitch)
+    );
+    if (!freshEvent && !freshWebpay) return;
 
     activeReloginRefreshes.add(autoReloginTabId);
     let refreshError;
     try {
         const roles = await getRoles(token, mall, true, accountId);
+        if (usesWebpay) {
+            await new Promise(r => setTimeout(r, 500));
+        }
         const totalDrawsLeft = await getTotalDrawsLeft(token, roles, mall, accountId);
         const lang = await getLanguage();
         await chrome.storage.local.set({
@@ -1534,6 +1442,8 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
             const result = results[0]?.result;
             if (result?.clicked) {
                 console.log(`[LilithDraw][${autoReloginMall}] Switched to the newly logged-in account`);
+                // Wait for the post-switch navigation and fresh token before refreshing.
+                return;
             } else if (result?.found) {
                 const lang = await getLanguage();
                 throw new Error(t("accountSwitchClickFailedError", {}, lang));
@@ -1545,8 +1455,14 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
         }
         await refreshStoreAfterRelogin(autoReloginMall, autoReloginAccountId);
     })().catch(error => {
+        const msg = String(error?.message || "");
+        if (/Frame with ID \d+ was removed|No tab with id|Cannot access contents of url|The tab was closed/i.test(msg)) {
+            console.log("[LilithDraw] Relogin redirect check skipped (tab closed or navigated):", msg);
+            return;
+        }
         console.error("[LilithDraw] Could not verify relogin redirect:", error);
         void (async () => {
+            await clearReloginSession(tabId);
             const lang = await getLanguage();
             await chrome.storage.local.set({
                 autoReloginStatus: t("accountSwitchDialogError", { error: error.message }, lang),
@@ -1616,8 +1532,9 @@ async function proactiveReloginExpiringAccounts() {
         const profiles = accounts.length > 0 ? accounts : [{ id: undefined }];
         for (const account of profiles) {
             const accountId = account.id;
-            const { token, isValidToken } = await getStoreData(mall, accountId);
-            if (!token || isValidToken === false || isJwtExpiringSoon(token, 30 * 60 * 1000)) {
+            const storeData = await getStoreData(mall, accountId);
+            const activeToken = getPrimaryTokenForMall(mall, storeData);
+            if (!activeToken || storeData.isValidToken === false || isJwtExpiringSoon(activeToken, 30 * 60 * 1000)) {
                 expiringQueue.push({ mall, accountId });
             }
         }
@@ -1625,36 +1542,48 @@ async function proactiveReloginExpiringAccounts() {
     await enqueueExpiredAccounts(expiringQueue);
 }
 
+let isAutoDrawAllRunning = false;
 async function autoDrawAllMalls(trigger = "triggerAutoCheck") {
+    if (isAutoDrawAllRunning) {
+        console.log(`[LilithDraw] Skipping overlapping autoDrawAllMalls (${trigger})`);
+        return false;
+    }
+    isAutoDrawAllRunning = true;
     const expiredQueue = [];
-    for (const mall of Object.keys(STORE_CONFIG)) {
-        const accounts = await getStoreAccounts(mall);
-        // No saved accounts: popup and token capture use the unprefixed keys, so must we.
-        const profiles = accounts.length > 0 ? accounts : [{ id: undefined }];
-        for (const account of profiles) {
-            const accountId = account.id;
-            try {
-                const token = await getToken(mall, accountId);
-                if (!token || isJwtExpired(token)) {
-                    expiredQueue.push({ mall, accountId });
-                    continue;
+    try {
+        for (const mall of Object.keys(STORE_CONFIG)) {
+            const accounts = await getStoreAccounts(mall);
+            // No saved accounts: popup and token capture use the unprefixed keys, so must we.
+            const profiles = accounts.length > 0 ? accounts : [{ id: undefined }];
+            for (const account of profiles) {
+                const accountId = account.id;
+                try {
+                    const storeData = await getStoreData(mall, accountId);
+                    const activeToken = getPrimaryTokenForMall(mall, storeData);
+                    if (!activeToken || isJwtExpired(activeToken)) {
+                        expiredQueue.push({ mall, accountId });
+                        continue;
+                    }
+                    await autoDrawMall(mall, trigger, accountId);
+                    const { isValidToken } = await getStoreData(mall, accountId);
+                    if (isValidToken === false && !expiredQueue.some(item => item.mall === mall && item.accountId === accountId)) {
+                        expiredQueue.push({ mall, accountId });
+                    }
+                } catch (e) {
+                    console.error(
+                        `[LilithDraw][${mall}][${accountId}] Scheduled draw failed:`,
+                        e
+                    );
                 }
-                await autoDrawMall(mall, trigger, accountId);
-                const { isValidToken } = await getStoreData(mall, accountId);
-                if (isValidToken === false && !expiredQueue.some(item => item.mall === mall && item.accountId === accountId)) {
-                    expiredQueue.push({ mall, accountId });
-                }
-            } catch (e) {
-                console.error(
-                    `[LilithDraw][${mall}][${accountId}] Scheduled draw failed:`,
-                    e
-                );
             }
         }
-    }
-    await enqueueExpiredAccounts(expiredQueue);
-    if (expiredQueue.length === 0) {
-        await maybeSendAutoLeaderboardWebhook();
+        await enqueueExpiredAccounts(expiredQueue);
+        if (expiredQueue.length === 0) {
+            await maybeSendAutoLeaderboardWebhook();
+        }
+        return true;
+    } finally {
+        isAutoDrawAllRunning = false;
     }
 }
 
@@ -1674,14 +1603,16 @@ async function autoDrawMall(mall, trigger, accountId) {
         await chrome.storage.local.set({
             [ask(mall, accountId, "drawLog")]: [header, t("logCheckingDraws", {}, lang)],
         });
-        const token = await getToken(mall, accountId);
-        if (!token) {
+        const storeData = await getStoreData(mall, accountId);
+        const token = storeData.token;
+        const activeToken = getPrimaryTokenForMall(mall, storeData);
+        if (!activeToken) {
             await chrome.storage.local.set({
                 [ask(mall, accountId, "drawLog")]: [header, t("logSkippedNoToken", {}, lang)],
             });
             return;
         }
-        if (isJwtExpired(token)) {
+        if (isJwtExpired(activeToken)) {
             await setStoreData(mall, { isValidToken: false }, accountId);
             await chrome.storage.local.set({
                 [ask(mall, accountId, "drawLog")]: [header, t("logSkippedExpiredToken", {}, lang)],
@@ -1728,8 +1659,9 @@ async function autoDrawMall(mall, trigger, accountId) {
 
 
 async function getRoles(token, mall, forceRefresh = false, accountId) {
+    const storeData = await getStoreData(mall, accountId);
     if (!forceRefresh) {
-        const cached = (await getStoreData(mall, accountId)).roles;
+        const cached = storeData.roles;
         if (cached?.length > 0) {
             console.log(`[LilithDraw][${mall}] Serving roles from cache (${cached.length})`);
             return cached;
@@ -1737,6 +1669,45 @@ async function getRoles(token, mall, forceRefresh = false, accountId) {
     }
 
     const config = STORE_CONFIG[mall];
+    const webpayToken = storeData.webpayToken;
+    if (config.rolesApiUrl && webpayToken && !isJwtExpired(webpayToken)) {
+        let json;
+        try {
+            const params = new URLSearchParams({
+                mallId: String(config.mallId),
+                language: "en",
+            });
+            json = await fetchJson(
+                `${config.rolesApiUrl}?${params}`,
+                {
+                    method: "GET",
+                    headers: {
+                        accept: "application/json, text/plain, */*",
+                        token: webpayToken,
+                    },
+                    mode: "cors",
+                    credentials: "omit",
+                },
+                accountId
+            );
+        } catch (error) {
+            if (error.status === 401 || error.status === 403) {
+                await setStoreData(mall, { roles: [], isValidToken: false }, accountId);
+            }
+            throw error;
+        }
+        const roles = normalizeWebpayRoles(json?.data?.roleList);
+        if (!Array.isArray(roles)) {
+            const lang = await getLanguage();
+            throw new Error(t("invalidRoleListError", {}, lang));
+        }
+        const firstAppUid = roles.find(r => Number(r.appUid) > 0)?.appUid;
+        const update = { roles, isValidToken: true };
+        if (firstAppUid) update.appUid = String(firstAppUid);
+        await setStoreData(mall, update, accountId);
+        return roles;
+    }
+
     let json;
     try {
         json = await fetchJson(
@@ -1772,10 +1743,38 @@ async function getCharacterById(token, roleId, mall, accountId) {
     return roles.find(c => String(c.roleId) === String(roleId));
 }
 
-async function getManifest(token, role, mall, accountId, cachedIdentifiers = null, cachedLang = null) {
+async function getManifest(token, role, mall, accountId, cachedIdentifiers = null, cachedLang = null, cachedWebpayToken = undefined, retries = 1) {
     const lang = cachedLang || await getLanguage();
-    const identifiers = cachedIdentifiers || getAppIdentifiers(await getStoreData(mall, accountId), lang);
+    const storeData = (!cachedIdentifiers || (STORE_CONFIG[mall]?.cardsApiUrl && cachedWebpayToken === undefined))
+        ? await getStoreData(mall, accountId)
+        : null;
+    const identifiers = cachedIdentifiers || getAppIdentifiers(storeData, lang, mall);
     const config = STORE_CONFIG[mall];
+    const webpayToken = cachedWebpayToken !== undefined ? cachedWebpayToken : storeData?.webpayToken;
+    if (config.cardsApiUrl && webpayToken && !isJwtExpired(webpayToken)) {
+        const params = new URLSearchParams({
+            mallId: String(config.mallId),
+            appId: String(identifiers.appId),
+            appUid: String(identifiers.appUid),
+            roleId: String(role.roleId),
+            language: "en",
+        });
+        return fetchJson(
+            `${config.cardsApiUrl}?${params}`,
+            {
+                method: "GET",
+                headers: {
+                    accept: "application/json, text/plain, */*",
+                    token: webpayToken,
+                },
+                mode: "cors",
+                credentials: "omit",
+                cache: "no-store",
+            },
+            accountId,
+            retries
+        );
+    }
     const params = new URLSearchParams({
         language: lang === "vi" ? "vi" : "en", osType: "pc",
         name: role.name, avatar: role.avatar,
@@ -1790,9 +1789,7 @@ async function getManifest(token, role, mall, accountId, cachedIdentifiers = nul
         {
             headers: {
                 accept: "application/json",
-                authorization: token,
-                "Cache-Control": "no-cache, no-store, must-revalidate",
-                Pragma: "no-cache"
+                authorization: token
             },
             cache: "no-store"
         },
@@ -1807,13 +1804,21 @@ async function getTotalDrawsLeft(token, roles, mall, accountId) {
         return 0;
     }
     const lang = await getLanguage();
-    const identifiers = getAppIdentifiers(await getStoreData(mall, accountId), lang);
+    const storeData = await getStoreData(mall, accountId);
+    const identifiers = getAppIdentifiers(storeData, lang, mall);
+    const webpayToken = storeData.webpayToken ?? null;
     let total = 0;
-    // shortcut: 3 parallel manifest requests, lower it if the API starts returning HTTP 429.
-    for (let i = 0; i < roles.length; i += 3) {
-        await Promise.all(roles.slice(i, i + 3).map(async role => {
+    const isWebpay = Boolean(STORE_CONFIG[mall]?.cardsApiUrl);
+    const batchSize = isWebpay ? 1 : 3;
+    const retries = isWebpay ? 2 : 1;
+    const delayMs = isWebpay ? 350 : 0;
+    for (let i = 0; i < roles.length; i += batchSize) {
+        if (i > 0 && delayMs > 0) {
+            await new Promise(r => setTimeout(r, delayMs));
+        }
+        await Promise.all(roles.slice(i, i + batchSize).map(async role => {
             try {
-                const manifest = await getManifest(token, role, mall, accountId, identifiers, lang);
+                const manifest = await getManifest(token, role, mall, accountId, identifiers, lang, webpayToken, retries);
                 total += getRoleDrawCount(manifest, mall);
             } catch (e) {
                 console.warn(`[LilithDraw][${mall}] Error getting draw count for role ${role.roleId}:`, e);
@@ -1825,35 +1830,28 @@ async function getTotalDrawsLeft(token, roles, mall, accountId) {
     return total;
 }
 
-async function drawOnce(token, role, mall, accountId, cachedIdentifiers) {
-    const identifiers = cachedIdentifiers || getAppIdentifiers(await getStoreData(mall, accountId));
+async function drawOnce(token, role, mall, accountId, cachedIdentifiers, cachedWebpayToken = undefined) {
+    const storeData = (!cachedIdentifiers || (STORE_CONFIG[mall]?.drawApiUrl && cachedWebpayToken === undefined))
+        ? await getStoreData(mall, accountId)
+        : null;
+    const identifiers = cachedIdentifiers || getAppIdentifiers(storeData, DEFAULT_LANGUAGE, mall);
     const config = STORE_CONFIG[mall];
-    const rolePayload = {
-        name: role.name, avatar: role.avatar,
-        svrId: role.svrId, svrName: "", roleId: role.roleId,
-        gmEnvId: "", bbxRegion: "global",
-        appId: identifiers.appId, appUid: identifiers.appUid
-    };
-    return fetchJson(
-        `${DRAW_API}/page/${config.pageId}/trigger`,
-        {
-            method: "POST",
-            headers: {
-                authorization: token,
-                accept: "application/json",
-                "content-type": "application/json;charset=UTF-8"
-            },
-            body: JSON.stringify({
-                language: "en",
-                role: rolePayload,
-                componentId: config.componentId,
-                action: "drawing",
-                params: {}
-            })
-        },
-        accountId
-    );
+    const webpayToken = cachedWebpayToken !== undefined ? cachedWebpayToken : storeData?.webpayToken;
+    if (config?.drawApiUrl) {
+        if (!webpayToken || isJwtExpired(webpayToken)) {
+            const lang = await getLanguage();
+            await setStoreData(mall, { isValidToken: false }, accountId);
+            void enqueueOrOpenRelogin(mall, accountId);
+            const error = new Error(t(webpayToken ? "tokenExpired" : "missingWebpayTokenError", {}, lang));
+            error.status = 401;
+            throw error;
+        }
+    }
+    const { url, options } = buildDrawRequest(mall, role, identifiers, token, webpayToken, "en", DRAW_API);
+    return fetchJson(url, options, accountId);
 }
+
+let rewardFlushQueue = Promise.resolve();
 
 async function runDraws(token, mall, forceRefreshRoles = false, accountId, onProgress = null) {
     const lang = await getLanguage();
@@ -1867,15 +1865,21 @@ async function runDraws(token, mall, forceRefreshRoles = false, accountId, onPro
     const flushSessionRewards = async () => {
         if (flushedRewards || Object.keys(sessionRewards).length === 0) return;
         flushedRewards = true;
-        try {
-            const data = await chrome.storage.local.get(["rewardTotals", "weeklyStats"]);
-            const rewardTotals = mergeRewardTotals(data.rewardTotals, sessionRewards);
-            const roleRewardsEntries = [...roleRewards.entries()].map(([role, rewards]) => ({ role, rewards }));
-            const weeklyStats = mergeWeeklyStats(data.weeklyStats, getCurrentWeekKey(), mall, roleRewardsEntries);
-            await chrome.storage.local.set({ rewardTotals, weeklyStats });
-        } catch (e) {
-            console.warn("[LilithDraw] Could not flush reward totals:", e);
-        }
+        const previousFlush = rewardFlushQueue;
+        const job = (async () => {
+            await previousFlush;
+            try {
+                const data = await chrome.storage.local.get(["rewardTotals", "weeklyStats"]);
+                const rewardTotals = mergeRewardTotals(data.rewardTotals, sessionRewards);
+                const roleRewardsEntries = [...roleRewards.entries()].map(([role, rewards]) => ({ role, rewards }));
+                const weeklyStats = mergeWeeklyStats(data.weeklyStats, getCurrentWeekKey(), mall, roleRewardsEntries);
+                await chrome.storage.local.set({ rewardTotals, weeklyStats });
+            } catch (e) {
+                console.warn("[LilithDraw] Could not flush reward totals:", e);
+            }
+        })();
+        rewardFlushQueue = job;
+        await job;
     };
     const reportProgress = async () => {
         if (typeof onProgress === "function") {
@@ -1931,13 +1935,14 @@ async function runDraws(token, mall, forceRefreshRoles = false, accountId, onPro
     const initialStoreData = await getStoreData(mall, accountId);
     let cachedIdentifiers;
     try {
-        cachedIdentifiers = getAppIdentifiers(initialStoreData, lang);
+        cachedIdentifiers = getAppIdentifiers(initialStoreData, lang, mall);
     } catch (err) {
         log.push(t("missingAppIdentifiersError", {}, lang) || err.message);
         await reportProgress();
         return log;
     }
     let currentTotalDraws = Number(initialStoreData.drawsLeft);
+    const cachedWebpayToken = initialStoreData.webpayToken ?? null;
 
     let remaining = 0;
     try {
@@ -1948,7 +1953,7 @@ async function runDraws(token, mall, forceRefreshRoles = false, accountId, onPro
                 return log;
             }
             try {
-                const manifest = await getManifest(token, role, mall, accountId, cachedIdentifiers);
+                const manifest = await getManifest(token, role, mall, accountId, cachedIdentifiers, lang, cachedWebpayToken);
                 const manifestIcons = getRewardIcons(manifest);
                 Object.assign(sessionRewardIcons, manifestIcons);
                 if (Object.keys(manifestIcons).length > 0) {
@@ -1966,11 +1971,16 @@ async function runDraws(token, mall, forceRefreshRoles = false, accountId, onPro
                             return log;
                         }
                         try {
-                            const result = await drawOnce(token, role, mall, accountId, cachedIdentifiers);
-                            const rewardId = result?.data?.rewardId;
-                            const reward = getRewardNameById(rewardId, lang) ||
-                                (result?.data?.reward ? translateRewardName(result.data.reward, lang) : null) ||
-                                (rewardId ? t("rewardFallback", { id: rewardId }, lang) : null);
+                            const result = await drawOnce(token, role, mall, accountId, cachedIdentifiers, cachedWebpayToken);
+                            const resultIcons = getRewardIcons(result);
+                            if (Object.keys(resultIcons).length > 0) {
+                                Object.assign(sessionRewardIcons, resultIcons);
+                                try {
+                                    const { rewardIcons: existingIcons = {} } = await chrome.storage.local.get("rewardIcons");
+                                    await chrome.storage.local.set({ rewardIcons: { ...existingIcons, ...resultIcons } });
+                                } catch (_) {}
+                            }
+                            const { rewardId, reward, remainingDraws } = extractDrawResult(result, lang);
                             if (!reward) throw new Error(result?.msg || t("missingRewardInfoError", {}, lang));
                             if (rewardId && sessionRewardIcons[rewardId] && !sessionRewardIcons[reward]) {
                                 sessionRewardIcons[reward] = sessionRewardIcons[rewardId];
@@ -1980,7 +1990,7 @@ async function runDraws(token, mall, forceRefreshRoles = false, accountId, onPro
                             if (!roleRewards.has(role)) roleRewards.set(role, {});
                             const roleCounts = roleRewards.get(role);
                             roleCounts[reward] = (roleCounts[reward] || 0) + 1;
-                            drawCount--;
+                            drawCount = remainingDraws !== null ? remainingDraws : drawCount - 1;
                             await reportProgress();
 
                             // Decrement drawsLeft in storage progressively in real time
@@ -2050,6 +2060,9 @@ async function runDraws(token, mall, forceRefreshRoles = false, accountId, onPro
                 void sendWebhookMessage(notifyText, discordPayload);
                 await new Promise(r => setTimeout(r, 800));
             }
+            if (STORE_CONFIG[mall]?.cardsApiUrl) {
+                await new Promise(r => setTimeout(r, 350));
+            }
         }
 
         // Draws left = what each role still had after its loop; avoids re-fetching every manifest.
@@ -2080,8 +2093,35 @@ async function getDrawHistory(token, roleOrRoleId, mall, accountId) {
         : await getCharacterById(token, roleOrRoleId, mall, accountId);
     if (!character) throw new Error(t("characterNotFoundError", {}, lang));
 
-    const identifiers = getAppIdentifiers(await getStoreData(mall, accountId), lang);
+    const storeData = await getStoreData(mall, accountId);
+    const identifiers = getAppIdentifiers(storeData, lang, mall);
     const config = STORE_CONFIG[mall];
+    const webpayToken = storeData.webpayToken;
+    if (config.historyApiUrl && webpayToken && !isJwtExpired(webpayToken)) {
+        const params = new URLSearchParams({
+            mallId: String(config.mallId),
+            appId: String(identifiers.appId),
+            appUid: String(identifiers.appUid),
+            roleId: String(character.roleId),
+            mallActivityId: String(config.mallActivityId),
+            language: "en",
+        });
+        const json = await fetchJson(
+            `${config.historyApiUrl}?${params}`,
+            {
+                method: "GET",
+                headers: {
+                    accept: "application/json, text/plain, */*",
+                    token: webpayToken,
+                },
+                mode: "cors",
+                credentials: "omit",
+                cache: "no-store",
+            },
+            accountId
+        );
+        return normalizeWebpayHistory(json);
+    }
     const params = new URLSearchParams({
         language: lang === "vi" ? "vi" : "en", osType: "pc",
         name: character.name, avatar: character.avatar || "",
@@ -2097,8 +2137,6 @@ async function getDrawHistory(token, roleOrRoleId, mall, accountId) {
             headers: {
                 accept: "application/json",
                 authorization: token,
-                "Cache-Control": "no-cache, no-store, must-revalidate",
-                Pragma: "no-cache",
             },
             cache: "no-store",
         },
@@ -2341,10 +2379,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
                 return;
             }
             const storeName = STORE_NAMES[autoReloginMall];
+            const friendlyError = msg.success ? "" : translatePassportError(msg.error, lang);
             await chrome.storage.local.set({
                 autoReloginStatus: msg.success
                     ? t("reloginSuccessStatus", { store: storeName }, lang)
-                    : t("reloginFailedStatus", { store: storeName, error: String(msg.error || t("unknownError", {}, lang)) }, lang),
+                    : t("reloginFailedStatus", { store: storeName, error: friendlyError }, lang),
             });
             if (msg.success) {
                 void chrome.notifications.create({
@@ -2358,13 +2397,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
                     type: "basic",
                     iconUrl: "images/icons/icon48.png",
                     title: t("reloginFailedNotificationTitle", { store: storeName }, lang),
-                    message: String(msg.error || t("unknownError", {}, lang)),
+                    message: friendlyError,
                 }).catch(() => {});
                 await clearReloginSession(autoReloginTabId);
                 await continueReloginSequence(
                     autoReloginMall,
                     autoReloginAccountId,
-                    String(msg.error || t("unknownError", {}, lang))
+                    friendlyError
                 );
             }
             sendResponse({ ok: true });
@@ -2376,7 +2415,14 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         (async () => {
             const mall = STORE_CONFIG[msg.mall] ? msg.mall : await getCurrentMall();
             const data = await getStoreData(mall, msg.accountId);
-            const expired = isJwtExpired(data.token);
+            const hasEventToken = !!data.token;
+            const hasWebpayToken = !!STORE_CONFIG[mall]?.rolesApiUrl && !!data.webpayToken;
+            const eventExpired = hasEventToken && isJwtExpired(data.token);
+            const webpayExpired = hasWebpayToken && isJwtExpired(data.webpayToken);
+            const hasAnyToken = hasEventToken || hasWebpayToken;
+            const expired = hasAnyToken &&
+                (!hasEventToken || eventExpired) &&
+                (!hasWebpayToken || webpayExpired);
             if (expired && data.isValidToken !== false) {
                 void setStoreData(mall, { isValidToken: false }, msg.accountId);
             }
@@ -2385,9 +2431,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
                 roles: data.roles,
                 drawsLeft: data.drawsLeft,
                 lastCheck: data.lastCheck,
-                isValidToken: expired ? false : data.isValidToken,
+                isValidToken: expired ? false : (hasWebpayToken && !webpayExpired && data.isValidToken === null ? true : data.isValidToken),
                 isExpired: expired,
-                hasToken: !!data.token,
+                hasToken: hasAnyToken,
+                hasWebpayToken,
             });
         })().catch(error => sendResponse({ error: error.message }));
         return true;
@@ -2398,23 +2445,39 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             const lang = await getLanguage();
             const mall = STORE_CONFIG[msg.mall] ? msg.mall : await getCurrentMall();
             const accountId = msg.accountId;
-            const token = await getToken(mall, accountId);
-            if (!token) { sendResponse({ error: t("noToken", {}, lang), hasToken: false }); return; }
-            if (isJwtExpired(token)) {
+            const storeData = await getStoreData(mall, accountId);
+            const token = storeData.token ?? null;
+            const webpayToken = STORE_CONFIG[mall]?.rolesApiUrl ? (storeData.webpayToken ?? null) : null;
+            const hasValidEventToken = Boolean(token && !isJwtExpired(token));
+            const hasValidWebpayToken = Boolean(webpayToken && !isJwtExpired(webpayToken));
+            if (!token && !webpayToken) {
+                sendResponse({ error: t("noToken", {}, lang), hasToken: false });
+                return;
+            }
+            if (!hasValidEventToken && !hasValidWebpayToken) {
                 await setStoreData(mall, { isValidToken: false }, accountId);
                 sendResponse({ error: t("tokenExpired", {}, lang), isValidToken: false, isExpired: true });
                 return;
             }
             try {
                 const roles = await getRoles(token, mall, true, accountId);
-                const totalDrawsLeft = await getTotalDrawsLeft(token, roles, mall, accountId);
-                const storeData = await getStoreData(mall, accountId);
+                const afterRoles = await getStoreData(mall, accountId);
+                const canCountDraws = Boolean(
+                    afterRoles.appUid &&
+                    (afterRoles.appId || STORE_CONFIG[mall]?.defaultAppId) &&
+                    ((STORE_CONFIG[mall]?.cardsApiUrl && hasValidWebpayToken) || hasValidEventToken)
+                );
+                let totalDrawsLeft = afterRoles.drawsLeft;
+                if (canCountDraws) {
+                    totalDrawsLeft = await getTotalDrawsLeft(token, roles, mall, accountId);
+                }
+                const updated = await getStoreData(mall, accountId);
                 sendResponse({
                     mall,
                     roles,
                     totalDrawsLeft,
-                    lastCheck: storeData.lastCheck,
-                    isValidToken: storeData.isValidToken ?? true
+                    lastCheck: updated.lastCheck,
+                    isValidToken: updated.isValidToken ?? true
                 });
             } catch (e) {
                 const isExp = e.status === 401 || e.status === 403 || /hết hạn|expired|invalid/i.test(e.message);
@@ -2424,6 +2487,43 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
                 sendResponse({ error: e.message, isValidToken: isExp ? false : undefined, isExpired: isExp });
             }
         })().catch(error => sendResponse({ error: error.message }));
+        return true;
+    }
+
+    if (msg.action === "sendLeaderboardWebhook") {
+        (async () => {
+            const lang = await getLanguage();
+            const allStorage = await chrome.storage.local.get(null);
+            const accountDraws = extractAllAccountsDraws(allStorage, allStorage.storeAccounts, STORE_CONFIG);
+            if (hasAccountsWithDrawsLeft(accountDraws)) {
+                sendResponse({ ok: false, error: t("podiumDrawsRemainingError", {}, lang), code: "DRAWS_REMAINING" });
+                return;
+            }
+            const targets = collectLeaderboardWebhookTargets(allStorage, {
+                sendDiscord: msg.sendDiscord !== false,
+                sendTelegram: msg.sendTelegram !== false,
+                requireChannelEnabled: false,
+            });
+            if (targets.length === 0) {
+                sendResponse({ ok: false, error: t("noWebhooksConfigured", {}, lang), code: "NO_TARGETS" });
+                return;
+            }
+            const currentWeek = getCurrentWeekKey();
+            const scores = allStorage.weeklyStats?.weekKey === currentWeek
+                ? (allStorage.weeklyStats?.characterScores || {})
+                : {};
+            const ranked = getRankedCharacterScores(scores);
+            const roleAvatarMap = buildRoleAvatarMap(allStorage);
+            const blob = await renderPodiumBlobOffscreen(ranked, currentWeek, lang, roleAvatarMap);
+            if (!blob) {
+                sendResponse({ ok: false, error: "Could not generate image" });
+                return;
+            }
+            const title = `${t("shareModalTitle", {}, lang)} (${currentWeek})`;
+            const caption = t("leaderboardMeta", {}, lang);
+            const result = await sendLeaderboardImageToTargets(targets, blob, currentWeek, title, caption);
+            sendResponse({ ok: result.successCount > 0, ...result });
+        })().catch(error => sendResponse({ ok: false, error: error.message }));
         return true;
     }
 
@@ -2494,19 +2594,20 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             await setSessionLock(lockKey, true);
             await chrome.storage.local.set({ [ask(mall, accountId, "isDrawing")]: true });
             try {
-                const token = await getToken(mall, accountId);
-                if (!token) {
+                const storeData = await getStoreData(mall, accountId);
+                const token = storeData.token;
+                const activeToken = getPrimaryTokenForMall(mall, storeData);
+                if (!activeToken) {
                     sendResponse({ error: t("noTokenInStorageError", {}, lang) });
                     responseSent = true;
                     return;
                 }
-                if (isJwtExpired(token)) {
+                if (isJwtExpired(activeToken)) {
                     await setStoreData(mall, { isValidToken: false }, accountId);
                     sendResponse({ error: t("tokenExpiredReloginError", {}, lang) });
                     responseSent = true;
                     return;
                 }
-                const storeData = await getStoreData(mall, accountId);
                 if (storeData.drawsLeft === 0) {
                     const roles = await getRoles(token, mall, false, accountId);
                     const freshDraws = await getTotalDrawsLeft(token, roles, mall, accountId);
@@ -2556,8 +2657,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             const lang = await getLanguage();
             const mall = STORE_CONFIG[msg.mall] ? msg.mall : await getCurrentMall();
             const accountId = msg.accountId;
-            const token = await getToken(mall, accountId);
-            if (!token) { sendResponse({ error: t("noToken", {}, lang) }); return; }
+            const storeData = await getStoreData(mall, accountId);
+            const token = storeData.token;
+            const activeToken = getPrimaryTokenForMall(mall, storeData);
+            if (!activeToken) { sendResponse({ error: t("noToken", {}, lang) }); return; }
             try {
                 const character = await getCharacterById(token, msg.roleId, mall, accountId);
                 if (!character) throw new Error(t("characterNotFoundError", {}, lang));

@@ -268,30 +268,70 @@ const toggleLogBtn = document.getElementById("toggleLogBtn");
 const closeLogBtn = document.getElementById("closeLogBtn");
 const headerContextBar = document.getElementById("headerContextBar");
 const captureBtn = document.getElementById("captureBtn");
+const refreshCharsBtnEl = document.getElementById("refreshCharsBtn");
+const drawNowBtnEl = document.getElementById("drawNowBtn");
+const drawAllBtnEl = document.getElementById("drawAllBtn");
+const reloginActionBtnIds = [
+    "testLilithReloginBtn",
+    "testPlutoReloginBtn",
+    "testLilithAccountsBtn",
+    "testPlutoAccountsBtn",
+];
 let captureLoadingTimer = null;
+let isCaptureLoading = false;
+let isCurrentAccountDrawing = false;
+let isDrawAllRunning = false;
+
+function syncActionButtonsState() {
+    const locked = isCaptureLoading;
+    if (refreshCharsBtnEl) {
+        refreshCharsBtnEl.disabled = locked || refreshInFlight;
+        refreshCharsBtnEl.classList.toggle("is-pending", locked);
+    }
+    if (drawNowBtnEl) {
+        drawNowBtnEl.disabled = locked || isCurrentAccountDrawing || isDrawAllRunning;
+        drawNowBtnEl.classList.toggle("is-pending", locked);
+        drawNowBtnEl.textContent = isCurrentAccountDrawing ? tr("drawingBtn") : tr("drawNowBtn");
+    }
+    if (drawAllBtnEl) {
+        drawAllBtnEl.disabled = locked || isDrawAllRunning;
+        drawAllBtnEl.classList.toggle("is-pending", locked);
+        drawAllBtnEl.textContent = isDrawAllRunning ? tr("drawingAllBtn") : tr("drawAllBtn");
+    }
+    for (const id of reloginActionBtnIds) {
+        const btn = document.getElementById(id);
+        if (btn) {
+            btn.disabled = locked;
+            btn.classList.toggle("is-pending", locked);
+        }
+    }
+}
 
 function setCaptureBtnLoading(isLoading) {
-    if (!captureBtn) return;
+    isCaptureLoading = Boolean(isLoading);
     if (captureLoadingTimer) {
         clearTimeout(captureLoadingTimer);
         captureLoadingTimer = null;
     }
-    const span = captureBtn.querySelector("span");
-    if (isLoading) {
-        captureBtn.disabled = true;
-        captureBtn.classList.add("is-loading");
-        if (span) span.textContent = tr("gettingToken");
-        captureLoadingTimer = setTimeout(() => {
-            setCaptureBtnLoading(false);
-        }, 90000);
-    } else {
-        captureBtn.disabled = false;
-        captureBtn.classList.remove("is-loading");
-        if (span) span.textContent = tr("captureBtn");
+    if (captureBtn) {
+        const span = captureBtn.querySelector("span");
+        if (isCaptureLoading) {
+            captureBtn.disabled = true;
+            captureBtn.classList.add("is-loading");
+            if (span) span.textContent = tr("gettingToken");
+            captureLoadingTimer = setTimeout(() => {
+                void syncCaptureBtnLoadingState();
+            }, 3 * 60 * 1000);
+        } else {
+            captureBtn.disabled = false;
+            captureBtn.classList.remove("is-loading");
+            if (span) span.textContent = tr("captureBtn");
+        }
     }
+    syncActionButtonsState();
 }
 
-async function syncCaptureBtnLoadingState(mall = getSelectedMall(), accountId = getSelectedAccountId()) {
+async function syncCaptureBtnLoadingState() {
     try {
         const session = await chrome.storage.session.get([
             "autoReloginStartedAt",
@@ -299,9 +339,7 @@ async function syncCaptureBtnLoadingState(mall = getSelectedMall(), accountId = 
             "autoReloginAccountId",
         ]);
         const isRunning = Number.isFinite(session.autoReloginStartedAt) &&
-            Date.now() - session.autoReloginStartedAt < 3 * 60 * 1000 &&
-            session.autoReloginMall === mall &&
-            session.autoReloginAccountId === accountId;
+            Date.now() - session.autoReloginStartedAt < 3 * 60 * 1000;
         setCaptureBtnLoading(isRunning);
     } catch {
         setCaptureBtnLoading(false);
@@ -899,9 +937,10 @@ async function renderCache(mall) {
         if (res?.error) throw new Error(res.error);
         const drawLogKey = accountStorageKey(mall, accountId, "drawLog");
         const tokenKey = accountStorageKey(mall, accountId, "token");
+        const webpayTokenKey = accountStorageKey(mall, accountId, "webpayToken");
         const isDrawingKey = accountStorageKey(mall, accountId, "isDrawing");
         const favoritesKey = accountStorageKey(mall, accountId, "favoriteRoleIds");
-        const storeData = await chrome.storage.local.get([drawLogKey, tokenKey, isDrawingKey, favoritesKey]);
+        const storeData = await chrome.storage.local.get([drawLogKey, tokenKey, webpayTokenKey, isDrawingKey, favoritesKey]);
         if (!isCurrentAccountView(mall, accountId, viewVersion)) return;
 
         const drawLog = storeData[drawLogKey];
@@ -911,22 +950,22 @@ async function renderCache(mall) {
             setCharsEmpty(tr("noDataCapturePrompt"));
             tokenBox.value = "";
             totalDrawsEl.textContent = tr("drawsRemainingPlaceholder");
+            isCurrentAccountDrawing = false;
+            syncActionButtonsState();
             return;
         }
 
-        const token = storeData[tokenKey];
+        const rawToken = storeData[tokenKey];
+        const rawWebpayToken = res.hasWebpayToken ? storeData[webpayTokenKey] : "";
+        const token = (rawToken && !isJwtExpired(rawToken)) ? rawToken : (rawWebpayToken || rawToken || "");
         const tokenEval = evaluateTokenStatus(token, res.isValidToken);
         setStatus(tokenEval.text, tokenEval.state);
         tokenBox.value = token || "";
 
         renderDrawsLeft(res.drawsLeft);
 
-        const isDrawing = storeData[isDrawingKey];
-        const drawBtn = document.getElementById("drawNowBtn");
-        if (drawBtn) {
-            drawBtn.disabled = !!isDrawing;
-            drawBtn.textContent = isDrawing ? tr("drawingBtn") : tr("drawNowBtn");
-        }
+        isCurrentAccountDrawing = Boolean(storeData[isDrawingKey]);
+        syncActionButtonsState();
 
         if (res.roles?.length > 0) {
             await renderChars(res.roles, mall, accountId, viewVersion, storeData[favoritesKey] ?? []);
@@ -949,9 +988,11 @@ async function fetchAndRender(mall) {
     setStatus(tr("refreshing"), null);
     setCharsLoading();
     refreshInFlight = true;
+    syncActionButtonsState();
     try {
         const res = await chrome.runtime.sendMessage({ action: "refresh", mall: m, accountId });
         refreshInFlight = false;
+        syncActionButtonsState();
         if (!isCurrentAccountView(m, accountId, viewVersion)) {
             return null;
         }
@@ -973,14 +1014,17 @@ async function fetchAndRender(mall) {
         }
 
         const tokenKey = accountStorageKey(m, accountId, "token");
+        const webpayTokenKey = accountStorageKey(m, accountId, "webpayToken");
         const favoritesKey = accountStorageKey(m, accountId, "favoriteRoleIds");
         let favoritesData = null;
         try {
-            const data = await chrome.storage.local.get([tokenKey, favoritesKey]);
+            const data = await chrome.storage.local.get([tokenKey, webpayTokenKey, favoritesKey]);
             if (!isCurrentAccountView(m, accountId, viewVersion)) {
                 return null;
             }
-            tokenBox.value = data[tokenKey] || "";
+            const rawToken = data[tokenKey];
+            const rawWebpayToken = STORE_CONFIG[m]?.rolesApiUrl ? data[webpayTokenKey] : "";
+            tokenBox.value = (rawToken && !isJwtExpired(rawToken)) ? rawToken : (rawWebpayToken || rawToken || "");
             favoritesData = data[favoritesKey] ?? [];
         } catch (error) {
             if (!isCurrentAccountView(m, accountId, viewVersion)) {
@@ -1005,6 +1049,7 @@ async function fetchAndRender(mall) {
         return res;
     } catch (err) {
         refreshInFlight = false;
+        syncActionButtonsState();
         if (!isCurrentAccountView(m, accountId, viewVersion)) return null;
         setStatus(tr("connectionError"), false);
         setCharsError(err.message || tr("extensionConnectionError"));
@@ -1044,13 +1089,13 @@ function showHistory(character, history) {
     div.id = "detailView";
     div.innerHTML = `
     <nav class="detail-nav">
-      <button id="backBtn" class="back-btn">${SVG_ICONS.arrowLeft}<span>${tr("backBtn")}</span></button>
-      <span class="detail-nav-title">${tr("drawHistoryTitle")}</span>
-      <button id="exportHistoryCsvBtn" class="detail-csv-btn" type="button" title="${tr("exportCsvTitle")}" aria-label="${tr("exportCsvTitle")}">
+      <button id="backBtn" class="back-btn">${SVG_ICONS.arrowLeft}<span class="back-btn-label"></span></button>
+      <span class="detail-nav-title"></span>
+      <button id="exportHistoryCsvBtn" class="detail-csv-btn" type="button">
         <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <path d="M8 2v8m0 0l-3-3m3 3l3-3M3 13h10" />
         </svg>
-        <span>${tr("exportCsvBtn")}</span>
+        <span class="detail-csv-label"></span>
       </button>
     </nav>
     <div class="content">
@@ -1064,10 +1109,19 @@ function showHistory(character, history) {
         </div>
       </div>
       <div class="history-card">
-        <div class="history-card-head">${tr("rewardsReceivedHead")}</div>
+        <div class="history-card-head"></div>
         <div class="history-list"></div>
       </div>
     </div>`;
+
+    div.querySelector(".back-btn-label").textContent = tr("backBtn");
+    div.querySelector(".detail-nav-title").textContent = tr("drawHistoryTitle");
+    const csvBtnEl = div.querySelector("#exportHistoryCsvBtn");
+    const exportCsvTitle = tr("exportCsvTitle");
+    csvBtnEl.title = exportCsvTitle;
+    csvBtnEl.setAttribute("aria-label", exportCsvTitle);
+    div.querySelector(".detail-csv-label").textContent = tr("exportCsvBtn");
+    div.querySelector(".history-card-head").textContent = tr("rewardsReceivedHead");
 
     const avatarWrap = div.querySelector(".hero-avatar-wrap");
     const avatar = div.querySelector(".hero-avatar");
@@ -1204,8 +1258,8 @@ function showHistoryLoading(name) {
     div.id = "detailView";
     div.innerHTML = `
     <nav class="detail-nav">
-      <button id="backBtn" class="back-btn">${SVG_ICONS.arrowLeft}<span>${tr("backBtn")}</span></button>
-      <span class="detail-nav-title">${tr("drawHistoryTitle")}</span>
+      <button id="backBtn" class="back-btn">${SVG_ICONS.arrowLeft}<span class="back-btn-label"></span></button>
+      <span class="detail-nav-title"></span>
     </nav>
     <div class="content">
       <div class="char-hero-card">
@@ -1214,12 +1268,17 @@ function showHistoryLoading(name) {
         </div>
       </div>
       <div class="history-card">
-        <div class="history-card-head">${tr("rewardsReceivedHead")}</div>
+        <div class="history-card-head"></div>
         <div class="history-list">
-          <div class="history-empty history-loading">${tr("loading")}</div>
+          <div class="history-empty history-loading"></div>
         </div>
       </div>
     </div>`;
+
+    div.querySelector(".back-btn-label").textContent = tr("backBtn");
+    div.querySelector(".detail-nav-title").textContent = tr("drawHistoryTitle");
+    div.querySelector(".history-card-head").textContent = tr("rewardsReceivedHead");
+    div.querySelector(".history-loading").textContent = tr("loading");
 
     div.querySelector(".hero-name").textContent = name;
     document.getElementById("main").parentNode.insertBefore(div, document.getElementById("main").nextSibling);
@@ -1559,7 +1618,7 @@ async function loadSavedLoginCredentials() {
         const data = await chrome.storage.local.get(null);
         const migrated = {};
         const removals = [];
-        const names = ["token", "roles", "drawsLeft", "lastCheck", "appUid", "appId", "isValidToken", "tokenTimestamp", "drawLog", "favoriteRoleIds"];
+        const names = ["token", "webpayToken", "webpayTokenTimestamp", "roles", "drawsLeft", "lastCheck", "appUid", "appId", "isValidToken", "tokenTimestamp", "drawLog", "favoriteRoleIds"];
         for (const mall of ["plutomall", "lilithstore"]) {
             if (!accountsByMall[mall].some(account => account.id === "legacy")) continue;
             for (const name of names) {
@@ -1846,16 +1905,14 @@ async function testRelogin(mall, accountId, { fromHeader = false } = {}) {
     }
 
     const isCurrentSelection = mall === getSelectedMall() && accountId === getSelectedAccountId();
-    if (isCurrentSelection) {
-        setCaptureBtnLoading(true);
-    }
+    setCaptureBtnLoading(true);
     setLoginSettingsStatus(tr("testingAndOpeningTabStatus", { store: storeName }));
     if (fromHeader) setStatus(tr("testingAndOpeningTabStatus", { store: storeName }));
     showToast({ type: "info", title: tr("notifyInfo"), message: tr("notifyLoginCheckStarted", { store: storeName }) });
     try {
         const response = await chrome.runtime.sendMessage({ action: "testRelogin", mall, accountId, isManual: true });
         if (response?.error) {
-            if (isCurrentSelection) setCaptureBtnLoading(false);
+            void syncCaptureBtnLoadingState();
             setLoginSettingsStatus(tr("testFailedError", { error: response.error }));
             if (fromHeader) setStatus(tr("testFailedError", { error: response.error }));
             showToast({ type: "error", title: tr("notifyFailed"), message: response.error });
@@ -1863,14 +1920,14 @@ async function testRelogin(mall, accountId, { fromHeader = false } = {}) {
             setLoginSettingsStatus(tr("openedBgTabStatus", { store: storeName }));
             if (fromHeader) setStatus(tr("openedBgTabStatus", { store: storeName }));
         } else {
-            if (isCurrentSelection) setCaptureBtnLoading(false);
+            void syncCaptureBtnLoadingState();
             const state = await chrome.storage.local.get("autoReloginStatus");
             const fallbackMsg = state.autoReloginStatus || tr("cannotStartLoginFallback");
             setLoginSettingsStatus(fallbackMsg);
             if (fromHeader) setStatus(fallbackMsg);
         }
     } catch (err) {
-        if (isCurrentSelection) setCaptureBtnLoading(false);
+        void syncCaptureBtnLoadingState();
         const errMsg = err.message;
         setLoginSettingsStatus(tr("sendRequestError", { error: errMsg }));
         if (fromHeader) setStatus(tr("sendRequestError", { error: errMsg }));
@@ -2522,8 +2579,12 @@ async function loadAvatarImage(url) {
         });
     }
 
+    if (!isHttpUrl(cleanUrl)) return null;
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5000);
     try {
-        const res = await fetch(cleanUrl);
+        const res = await fetch(cleanUrl, { signal: controller.signal });
         if (res.ok) {
             const blob = await res.blob();
             const objectUrl = URL.createObjectURL(blob);
@@ -2542,6 +2603,8 @@ async function loadAvatarImage(url) {
         }
     } catch {
         // Fall back to direct Image load with crossOrigin
+    } finally {
+        clearTimeout(timer);
     }
 
     return new Promise((resolve) => {
@@ -2654,352 +2717,28 @@ function renderPodium(container, top3, rewardIcons = {}, roleAvatarMap = {}) {
     }
 }
 
-function drawRoundRect(ctx, x, y, w, h, r) {
-    if (typeof ctx.roundRect === "function") {
-        ctx.beginPath();
-        ctx.roundRect(x, y, w, h, r);
-        return;
-    }
-    ctx.beginPath();
-    ctx.moveTo(x + r, y);
-    ctx.arcTo(x + w, y, x + w, y + h, r);
-    ctx.arcTo(x + w, y + h, x, y + h, r);
-    ctx.arcTo(x, y + h, x, y, r);
-    ctx.arcTo(x, y + w, y, r);
-    ctx.closePath();
-}
-
 async function drawShareCard(canvas, ranked, weekKey, lang, rewardIcons = {}, roleAvatarMap = {}) {
-    const top3 = ranked.slice(0, 3);
-    const runnersUp = ranked.slice(3, 8);
-
-    const dpr = 2;
-    const baseW = 680;
-    const headerH = 104;
-    const podiumH = top3.length > 0 ? 275 : 80;
-    const runnersH = runnersUp.length > 0 ? 46 + (runnersUp.length * 44) : 0;
-    const footerH = 50;
-    const baseH = headerH + podiumH + runnersH + footerH;
-
-    canvas.width = baseW * dpr;
-    canvas.height = baseH * dpr;
+    const layout = computeLeaderboardLayout(ranked);
+    canvas.width = layout.baseW * layout.dpr;
+    canvas.height = layout.baseH * layout.dpr;
     canvas.style.width = "100%";
     canvas.style.height = "auto";
     canvas.style.maxWidth = "100%";
     canvas.style.display = "block";
 
+    const [slotAvatars, slotRewardImgs] = await Promise.all([
+        Promise.all(layout.slots.map(s => {
+            const url = s.char.avatar || roleAvatarMap[String(s.char.roleId)] || cachedRoles.find(r => String(r.roleId) === String(s.char.roleId))?.avatar || "";
+            return loadAvatarImage(url);
+        })),
+        Promise.all(layout.slots.map(s => {
+            const topRewards = getTopCharacterRewards(s.char.rewards, 3);
+            return Promise.all(topRewards.map(r => loadRewardImage(r.name, rewardIcons)));
+        })),
+    ]);
+
     const ctx = canvas.getContext("2d");
-    ctx.scale(dpr, dpr);
-
-    // 1. Background
-    ctx.fillStyle = "#181715";
-    ctx.fillRect(0, 0, baseW, baseH);
-
-    // Ambient glow
-    const glow = ctx.createRadialGradient(baseW / 2, 40, 20, baseW / 2, 40, 340);
-    glow.addColorStop(0, "rgba(204, 120, 92, 0.14)");
-    glow.addColorStop(1, "rgba(24, 23, 21, 0)");
-    ctx.fillStyle = glow;
-    ctx.fillRect(0, 0, baseW, baseH);
-
-    // Outer border
-    ctx.strokeStyle = "#2d2a26";
-    ctx.lineWidth = 1;
-    drawRoundRect(ctx, 1, 1, baseW - 2, baseH - 2, 12);
-    ctx.stroke();
-
-    // 2. Header
-    ctx.fillStyle = "#252320";
-    drawRoundRect(ctx, 28, 22, 120, 22, 11);
-    ctx.fill();
-    ctx.strokeStyle = "#3d3a35";
-    drawRoundRect(ctx, 28, 22, 120, 22, 11);
-    ctx.stroke();
-
-    ctx.fillStyle = "#cc785c";
-    ctx.font = "bold 10px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif";
-    ctx.textAlign = "center";
-    ctx.textBaseline = "middle";
-    ctx.fillText("ROK WEEKLY AUTO", 88, 33);
-
-    ctx.textAlign = "left";
-    ctx.textBaseline = "alphabetic";
-    ctx.fillStyle = "#faf9f5";
-    ctx.font = "bold 20px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif";
-    const titleText = t("shareModalTitle", {}, lang) || "Weekly Luck Leaderboard";
-    ctx.fillText(titleText, 28, 70);
-
-    ctx.fillStyle = "#a09d96";
-    ctx.font = "12px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif";
-    const metaText = `Week: ${weekKey} • ${t("leaderboardMeta", {}, lang) || "Resets Friday 00:05 UTC"}`;
-    ctx.fillText(metaText, 28, 88);
-
-    ctx.strokeStyle = "#282623";
-    ctx.beginPath();
-    ctx.moveTo(28, 102);
-    ctx.lineTo(baseW - 28, 102);
-    ctx.stroke();
-
-    let curY = 115;
-
-    // 3. Podium Top 3
-    if (top3.length > 0) {
-        const slots = [];
-        if (top3.length >= 2) slots.push({ rank: 2, char: top3[1] });
-        if (top3.length >= 1) slots.push({ rank: 1, char: top3[0] });
-        if (top3.length >= 3) slots.push({ rank: 3, char: top3[2] });
-
-        // Preload avatar images for top 3
-        const avatarImgs = await Promise.all(
-            slots.map(s => {
-                const url = s.char.avatar || roleAvatarMap[String(s.char.roleId)] || cachedRoles.find(r => String(r.roleId) === String(s.char.roleId))?.avatar || "";
-                return loadAvatarImage(url);
-            })
-        );
-
-        // Preload reward images for top 3
-        const slotRewardImgs = await Promise.all(
-            slots.map(s => {
-                const topRewards = getTopCharacterRewards(s.char.rewards, 3);
-                return Promise.all(topRewards.map(r => loadRewardImage(r.name, rewardIcons)));
-            })
-        );
-
-        const colW = 180;
-        const gap = 20;
-        const totalPodiumW = (slots.length * colW) + ((slots.length - 1) * gap);
-        const startX = (baseW - totalPodiumW) / 2;
-
-        const rankColors = {
-            1: { main: "#d97706", grad1: "rgba(217, 119, 6, 0.28)", grad2: "rgba(37, 35, 32, 0.95)", border: "#d97706", height: 86 },
-            2: { main: "#94a3b8", grad1: "rgba(148, 163, 184, 0.22)", grad2: "rgba(37, 35, 32, 0.95)", border: "#64748b", height: 68 },
-            3: { main: "#cc785c", grad1: "rgba(204, 120, 92, 0.22)", grad2: "rgba(37, 35, 32, 0.95)", border: "#a9583e", height: 54 }
-        };
-
-        const podiumBaseline = curY + 248;
-
-        for (let i = 0; i < slots.length; i++) {
-            const slot = slots[i];
-            const cfg = rankColors[slot.rank];
-            const x = startX + (i * (colW + gap));
-            const pTop = podiumBaseline - cfg.height;
-
-            const pedGrad = ctx.createLinearGradient(x, pTop, x, podiumBaseline);
-            pedGrad.addColorStop(0, cfg.grad1);
-            pedGrad.addColorStop(1, cfg.grad2);
-            ctx.fillStyle = pedGrad;
-            drawRoundRect(ctx, x, pTop, colW, cfg.height, 8);
-            ctx.fill();
-            ctx.strokeStyle = cfg.border;
-            ctx.lineWidth = 1.2;
-            drawRoundRect(ctx, x, pTop, colW, cfg.height, 8);
-            ctx.stroke();
-
-            // 1. Inside pedestal box (TOP): Reward Badges with 20px icons
-            const topRewards = getTopCharacterRewards(slot.char.rewards, 3);
-            const rewImgs = slotRewardImgs[i] || [];
-            if (topRewards.length > 0) {
-                const hasImgs = rewImgs.some(Boolean);
-                if (hasImgs) {
-                    const badgeW = 50;
-                    const badgeH = 24;
-                    const totalBadgesW = (topRewards.length * badgeW) + ((topRewards.length - 1) * 6);
-                    let rx = x + ((colW - totalBadgesW) / 2);
-                    const ry = pTop + 10;
-                    for (let rIdx = 0; rIdx < topRewards.length; rIdx++) {
-                        const r = topRewards[rIdx];
-                        const rImg = rewImgs[rIdx];
-                        ctx.fillStyle = "#181715";
-                        drawRoundRect(ctx, rx, ry, badgeW, badgeH, 12);
-                        ctx.fill();
-                        ctx.strokeStyle = "#383530";
-                        ctx.lineWidth = 1;
-                        drawRoundRect(ctx, rx, ry, badgeW, badgeH, 12);
-                        ctx.stroke();
-
-                        if (rImg) {
-                            ctx.drawImage(rImg, rx + 3, ry + 2, 20, 20);
-                        }
-                        ctx.fillStyle = "#faf9f5";
-                        ctx.font = "bold 10px monospace";
-                        ctx.textAlign = "left";
-                        ctx.textBaseline = "middle";
-                        ctx.fillText(`x${r.count}`, rx + 26, ry + 12);
-                        rx += badgeW + 6;
-                    }
-                } else {
-                    const rewStr = topRewards.map(r => `x${r.count} ${translateRewardName(r.name, lang)}`).join(" • ");
-                    ctx.fillStyle = "#e8e0d2";
-                    ctx.font = "9.5px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif";
-                    ctx.textAlign = "center";
-                    ctx.textBaseline = "alphabetic";
-                    ctx.fillText(rewStr.length > 28 ? rewStr.slice(0, 26) + "…" : rewStr, x + (colW / 2), pTop + 22);
-                }
-            }
-
-            // 2. Inside pedestal box (BOTTOM): Reward points!
-            const pillW = 82;
-            const pillH = 19;
-            const pillX = x + ((colW - pillW) / 2);
-            const pillY = podiumBaseline - 25;
-            ctx.fillStyle = "#181715";
-            drawRoundRect(ctx, pillX, pillY, pillW, pillH, 9.5);
-            ctx.fill();
-            ctx.strokeStyle = cfg.border;
-            ctx.lineWidth = 1;
-            drawRoundRect(ctx, pillX, pillY, pillW, pillH, 9.5);
-            ctx.stroke();
-
-            ctx.fillStyle = cfg.main;
-            ctx.font = "bold 10px monospace";
-            ctx.textAlign = "center";
-            ctx.textBaseline = "middle";
-            ctx.fillText(`${Number(slot.char.score).toLocaleString()} pts`, x + (colW / 2), pillY + 9.5);
-
-            // 3. Above pedestal box: Avatar, Rank, Char Name, Server
-            const avatarR = slot.rank === 1 ? 26 : 22;
-            const avatarX = x + (colW / 2);
-            const avatarY = pTop - 44 - avatarR;
-
-            // Crown or Medal indicator above avatar
-            ctx.fillStyle = cfg.main;
-            ctx.font = `bold ${slot.rank === 1 ? 16 : 14}px sans-serif`;
-            ctx.textAlign = "center";
-            ctx.textBaseline = "middle";
-            ctx.fillText(slot.rank === 1 ? "👑" : (slot.rank === 2 ? "🥈" : "🥉"), avatarX, avatarY - avatarR - 11);
-
-            // Ring around avatar
-            ctx.beginPath();
-            ctx.arc(avatarX, avatarY, avatarR + 2.5, 0, Math.PI * 2);
-            ctx.fillStyle = cfg.main;
-            ctx.fill();
-
-            // Avatar background
-            ctx.beginPath();
-            ctx.arc(avatarX, avatarY, avatarR, 0, Math.PI * 2);
-            ctx.fillStyle = "#252320";
-            ctx.fill();
-
-            // Avatar image or fallback monogram
-            const avatarImg = avatarImgs[i];
-            if (avatarImg) {
-                ctx.save();
-                ctx.beginPath();
-                ctx.arc(avatarX, avatarY, avatarR, 0, Math.PI * 2);
-                ctx.clip();
-                ctx.drawImage(avatarImg, avatarX - avatarR, avatarY - avatarR, avatarR * 2, avatarR * 2);
-                ctx.restore();
-            } else {
-                const initials = getInitials(slot.char.name);
-                ctx.fillStyle = "#faf9f5";
-                ctx.font = `bold ${slot.rank === 1 ? 16 : 13}px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif`;
-                ctx.textAlign = "center";
-                ctx.textBaseline = "middle";
-                ctx.fillText(initials, avatarX, avatarY);
-            }
-
-            // Rank pill badge (anchored right at the bottom edge of avatar)
-            ctx.fillStyle = cfg.main;
-            drawRoundRect(ctx, avatarX - 14, avatarY + avatarR - 7, 28, 15, 7.5);
-            ctx.fill();
-            ctx.fillStyle = "#ffffff";
-            ctx.font = "bold 9.5px monospace";
-            ctx.textAlign = "center";
-            ctx.textBaseline = "middle";
-            ctx.fillText(`#${slot.rank}`, avatarX, avatarY + avatarR + 0.5);
-
-            // Character name (with clear spacing below rank badge)
-            ctx.fillStyle = "#faf9f5";
-            ctx.font = "bold 12px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif";
-            ctx.textAlign = "center";
-            ctx.textBaseline = "middle";
-            const cName = slot.char.name || slot.char.roleId;
-            const cNameTrunc = cName.length > 18 ? cName.slice(0, 16) + "…" : cName;
-            ctx.fillText(cNameTrunc, avatarX, pTop - 22);
-
-            // Server ID (below character name, just above pedestal top)
-            ctx.fillStyle = "#a09d96";
-            ctx.font = "10px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif";
-            ctx.textAlign = "center";
-            ctx.textBaseline = "middle";
-            const svrStr = slot.char.svrId ? `#${slot.char.svrId}` : "";
-            if (svrStr) {
-                ctx.fillText(svrStr, avatarX, pTop - 9);
-            }
-        }
-
-        curY = podiumBaseline + 16;
-    }
-
-    // 4. Runners-up list (Ranks 4 to 8)
-    if (runnersUp.length > 0) {
-        ctx.textAlign = "left";
-        ctx.fillStyle = "#a09d96";
-        ctx.font = "bold 11px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif";
-        const runnersTitle = t("runnersUp", {}, lang) || "RUNNERS-UP";
-        ctx.fillText(runnersTitle.toUpperCase(), 32, curY + 14);
-        curY += 24;
-
-        runnersUp.forEach((runner, idx) => {
-            const rankNum = idx + 4;
-            const rowX = 28;
-            const rowW = baseW - 56;
-            const rowH = 36;
-
-            ctx.fillStyle = "#1f1e1b";
-            drawRoundRect(ctx, rowX, curY, rowW, rowH, 6);
-            ctx.fill();
-            ctx.strokeStyle = "#2d2a26";
-            ctx.lineWidth = 1;
-            drawRoundRect(ctx, rowX, curY, rowW, rowH, 6);
-            ctx.stroke();
-
-            ctx.fillStyle = "#cc785c";
-            ctx.font = "bold 11px monospace";
-            ctx.textAlign = "left";
-            ctx.fillText(`#${rankNum}`, rowX + 12, curY + 22);
-
-            ctx.fillStyle = "#faf9f5";
-            ctx.font = "bold 11px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif";
-            const svrText = runner.svrId ? ` (#${runner.svrId})` : "";
-            const fullName = `${runner.name || runner.roleId}${svrText}`;
-            ctx.fillText(fullName.length > 25 ? fullName.slice(0, 23) + "…" : fullName, rowX + 44, curY + 22);
-
-            const topRew = getTopCharacterRewards(runner.rewards, 2);
-            if (topRew.length > 0) {
-                const rewStr = topRew.map(r => `x${r.count} ${translateRewardName(r.name, lang)}`).join(", ");
-                ctx.fillStyle = "#8e8b82";
-                ctx.font = "10px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif";
-                ctx.fillText(rewStr.length > 30 ? rewStr.slice(0, 28) + "…" : rewStr, rowX + 240, curY + 22);
-            }
-
-            ctx.fillStyle = "#252320";
-            drawRoundRect(ctx, rowX + rowW - 84, curY + 7, 72, 22, 11);
-            ctx.fill();
-            ctx.fillStyle = "#cc785c";
-            ctx.font = "bold 10.5px monospace";
-            ctx.textAlign = "center";
-            ctx.fillText(`${Number(runner.score).toLocaleString()} pts`, rowX + rowW - 48, curY + 22);
-
-            curY += rowH + 6;
-        });
-    }
-
-    // 5. Footer
-    ctx.strokeStyle = "#282623";
-    ctx.beginPath();
-    ctx.moveTo(28, baseH - 36);
-    ctx.lineTo(baseW - 28, baseH - 36);
-    ctx.stroke();
-
-    ctx.textAlign = "left";
-    ctx.fillStyle = "#6c6a64";
-    ctx.font = "10px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif";
-    ctx.fillText("Rise of Kingdoms Weekly Auto • https://github.com/Iwant2dye8976/rokautodraw", 28, baseH - 18);
-
-    ctx.textAlign = "right";
-    const dateStr = new Date().toISOString().slice(0, 10);
-    ctx.fillText(dateStr, baseW - 28, baseH - 18);
+    drawLeaderboardCard(ctx, layout, weekKey, lang, { slotAvatars, slotRewardImgs });
 }
 
 async function openShareModal() {
@@ -3144,100 +2883,29 @@ if (downloadShareImageBtn) {
 const sendWebhookShareImageBtn = document.getElementById("sendWebhookShareImageBtn");
 if (sendWebhookShareImageBtn) {
     sendWebhookShareImageBtn.addEventListener("click", async () => {
-        const canvas = document.getElementById("shareCanvas");
-        if (!canvas) return;
-
-        const allStorage = await chrome.storage.local.get(null);
-        const accountDraws = extractAllAccountsDraws(allStorage, allStorage.storeAccounts, STORE_CONFIG);
-        if (hasAccountsWithDrawsLeft(accountDraws)) {
-            showToast({ type: "info", title: tr("notifyInfo"), message: tr("podiumDrawsRemainingError") });
-            return;
-        }
-
-        const {
-            discordWebhookEnabled,
-            discordWebhookUrl,
-            telegramWebhookEnabled,
-            telegramWebhookUrl,
-            webhookEnabled,
-            webhookUrl,
-        } = allStorage;
-
         const sendDiscord = autoLeaderboardDiscordCheckbox ? autoLeaderboardDiscordCheckbox.checked : true;
         const sendTelegram = autoLeaderboardTelegramCheckbox ? autoLeaderboardTelegramCheckbox.checked : true;
 
-        const discordUrls = [
-            ...parseWebhookUrls(discordWebhookUrl),
-            ...parseWebhookUrls(webhookUrl).filter(u => u.includes("discord.com") || u.includes("discordapp.com")),
-        ];
-        const uniqueDiscordUrls = [...new Set(discordUrls)];
-
-        const telegramUrls = [
-            ...parseWebhookUrls(telegramWebhookUrl),
-            ...parseWebhookUrls(webhookUrl).filter(u => u.includes("api.telegram.org")),
-        ];
-        const uniqueTelegramUrls = [...new Set(telegramUrls)];
-
-        const targets = [];
-        if (sendDiscord && (discordWebhookEnabled || uniqueDiscordUrls.length > 0)) {
-            for (const url of uniqueDiscordUrls) {
-                targets.push({ type: "discord", url });
-            }
-        }
-        if (sendTelegram && (telegramWebhookEnabled || uniqueTelegramUrls.length > 0)) {
-            for (const url of uniqueTelegramUrls) {
-                targets.push({ type: "telegram", url });
-            }
-        }
-
-        if (targets.length === 0) {
-            showToast({ type: "info", title: tr("notifyFailed"), message: tr("noWebhooksConfigured") });
-            return;
-        }
-
         sendWebhookShareImageBtn.disabled = true;
         try {
-            const blob = await new Promise(resolve => canvas.toBlob(resolve, "image/png"));
-            if (!blob) throw new Error("Could not generate image");
-
-            const currentWeek = getCurrentWeekKey();
-            const title = `${tr("shareModalTitle")} (${currentWeek})`;
-            const caption = tr("leaderboardMeta");
-
-            let successCount = 0;
-            const errors = [];
-
-            for (const target of targets) {
-                try {
-                    if (target.type === "discord") {
-                        const formData = new FormData();
-                        formData.append("files[0]", blob, "leaderboard.png");
-                        formData.append("payload_json", JSON.stringify(buildDiscordImagePayload(title, caption)));
-                        const res = await fetch(target.url, { method: "POST", body: formData });
-                        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-                        successCount++;
-                    } else if (target.type === "telegram") {
-                        const photoUrl = getWebhookPhotoEndpoint(target.url);
-                        const urlObj = new URL(photoUrl);
-                        const chatId = urlObj.searchParams.get("chat_id");
-                        const formData = new FormData();
-                        if (chatId) formData.append("chat_id", chatId);
-                        formData.append("photo", blob, `rok-leaderboard-${currentWeek}.png`);
-                        formData.append("caption", `${title}\n${caption}`);
-                        const res = await fetch(photoUrl, { method: "POST", body: formData });
-                        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-                        successCount++;
-                    }
-                } catch (err) {
-                    console.error("Send webhook error:", err);
-                    errors.push(err.message);
-                }
-            }
-
-            if (successCount > 0) {
-                showToast({ type: "success", title: tr("notifySuccess"), message: tr("webhookImageSent", { count: successCount }) });
+            const res = await chrome.runtime.sendMessage({
+                action: "sendLeaderboardWebhook",
+                sendDiscord,
+                sendTelegram,
+            });
+            if (res?.ok) {
+                showToast({ type: "success", title: tr("notifySuccess"), message: tr("webhookImageSent", { count: res.successCount }) });
+            } else if (res?.code === "DRAWS_REMAINING" || res?.code === "NO_TARGETS") {
+                showToast({
+                    type: "info",
+                    title: res.code === "DRAWS_REMAINING" ? tr("notifyInfo") : tr("notifyFailed"),
+                    message: res.error,
+                });
             } else {
-                showToast({ type: "error", title: tr("notifyFailed"), message: tr("webhookImageFailed", { error: errors.join(", ") }) });
+                const detail = Array.isArray(res?.errors) && res.errors.length > 0
+                    ? res.errors.join(", ")
+                    : (res?.error || tr("unknownError"));
+                showToast({ type: "error", title: tr("notifyFailed"), message: tr("webhookImageFailed", { error: detail }) });
             }
         } catch (err) {
             console.error("Webhook image error:", err);
@@ -3446,6 +3114,17 @@ if (clearRewardsBtn) {
 renderRewardTotals();
 
 chrome.storage.onChanged.addListener((changes, areaName) => {
+    if (areaName === "session") {
+        if (
+            changes.autoReloginStartedAt ||
+            changes.autoReloginTabId ||
+            changes.autoReloginMall ||
+            changes.autoReloginAccountId
+        ) {
+            void syncCaptureBtnLoadingState();
+        }
+        return;
+    }
     if (areaName !== "local") return;
     if (changes.language) {
         applyLanguage(changes.language.newValue || DEFAULT_LANGUAGE);
@@ -3497,10 +3176,10 @@ chrome.storage.onChanged.addListener((changes, areaName) => {
         setLoginSettingsStatus(statusMsg);
         const lower = statusMsg.toLowerCase();
         if (lower.includes("thành công") || lower.includes("successfully") || lower.includes("success")) {
-            setCaptureBtnLoading(false);
+            void syncCaptureBtnLoadingState();
             showToast({ type: "success", title: tr("notifySuccess"), message: statusMsg });
         } else if (lower.includes("thất bại") || lower.includes("failed") || lower.includes("error") || lower.includes("lỗi")) {
-            setCaptureBtnLoading(false);
+            void syncCaptureBtnLoadingState();
             showToast({ type: "error", title: tr("notifyFailed"), message: statusMsg, duration: 6000 });
         } else {
             showToast({ type: "info", title: tr("notifyInfo"), message: statusMsg });
@@ -3522,12 +3201,8 @@ chrome.storage.onChanged.addListener((changes, areaName) => {
     }
     const isDrawingKey = accountStorageKey(mall, accountId, "isDrawing");
     if (changes[isDrawingKey]) {
-        const isDrawing = changes[isDrawingKey].newValue === true;
-        const btn = document.getElementById("drawNowBtn");
-        if (btn) {
-            btn.disabled = isDrawing;
-            btn.textContent = isDrawing ? tr("drawingBtn") : tr("drawNowBtn");
-        }
+        isCurrentAccountDrawing = changes[isDrawingKey].newValue === true;
+        syncActionButtonsState();
     }
     const drawsLeftKey = accountStorageKey(mall, accountId, "drawsLeft");
     if (changes.rewardTotals || changes.weeklyStats) {
@@ -3539,11 +3214,12 @@ chrome.storage.onChanged.addListener((changes, areaName) => {
     if (
         !refreshInFlight && (
             changes[accountStorageKey(mall, accountId, "token")] ||
+            changes[accountStorageKey(mall, accountId, "webpayToken")] ||
             changes[accountStorageKey(mall, accountId, "isValidToken")] ||
             changes[accountStorageKey(mall, accountId, "roles")]
         )
     ) {
-        setCaptureBtnLoading(false);
+        void syncCaptureBtnLoadingState();
         renderCache(mall);
     }
 });
@@ -3555,6 +3231,7 @@ document.getElementById("captureBtn").addEventListener("click", async () => {
 });
 
 document.getElementById("refreshCharsBtn").addEventListener("click", async () => {
+    if (isCaptureLoading) return;
     try {
         showToast({ type: "info", message: tr("refreshing") });
         await persistLoginAccounts({ validate: false });
@@ -3567,6 +3244,7 @@ document.getElementById("refreshCharsBtn").addEventListener("click", async () =>
 });
 
 document.getElementById("drawNowBtn").addEventListener("click", async () => {
+    if (isCaptureLoading) return;
     try {
         await persistLoginAccounts({ validate: false });
     } catch (error) {
@@ -3576,17 +3254,16 @@ document.getElementById("drawNowBtn").addEventListener("click", async () => {
     }
     const mall = getSelectedMall();
     const accountId = getSelectedAccountId();
-    const btn = document.getElementById("drawNowBtn");
-    btn.disabled = true;
-    btn.textContent = tr("drawingBtn");
+    isCurrentAccountDrawing = true;
+    syncActionButtonsState();
     showLog();
     logEl.textContent = tr("startingDraw");
     showToast({ type: "info", message: tr("notifyDrawStarted") });
 
     try {
         const res = await chrome.runtime.sendMessage({ action: "drawNow", mall, accountId });
-        btn.disabled = false;
-        btn.textContent = tr("drawNowBtn");
+        isCurrentAccountDrawing = false;
+        syncActionButtonsState();
         if (res?.error) {
             const isExp = /hết hạn|expired|invalid|401|403/i.test(res.error);
             setStatus(isExp ? tr("tokenExpired") : (res.error.length > 25 ? res.error.slice(0, 25) + "…" : res.error), false);
@@ -3601,8 +3278,8 @@ document.getElementById("drawNowBtn").addEventListener("click", async () => {
         showToast({ type: "success", title: tr("notifySuccess"), message: tr("notifyDrawCompleted") });
         void renderCache(mall);
     } catch (err) {
-        btn.disabled = false;
-        btn.textContent = tr("drawNowBtn");
+        isCurrentAccountDrawing = false;
+        syncActionButtonsState();
         setStatus(err.message);
         showToast({ type: "error", title: tr("notifyFailed"), message: err.message });
     }
@@ -3658,15 +3335,16 @@ document.getElementById("drawNowBtn").addEventListener("click", async () => {
 const drawAllBtn = document.getElementById("drawAllBtn");
 if (drawAllBtn) {
     drawAllBtn.addEventListener("click", async () => {
-        drawAllBtn.disabled = true;
-        drawAllBtn.textContent = tr("drawingAllBtn");
+        if (isCaptureLoading) return;
+        isDrawAllRunning = true;
+        syncActionButtonsState();
         showLog();
         logEl.textContent = tr("startingDrawAll");
         showToast({ type: "info", message: tr("startingDrawAll") });
         try {
             const res = await chrome.runtime.sendMessage({ action: "drawAll" });
-            drawAllBtn.disabled = false;
-            drawAllBtn.textContent = tr("drawAllBtn");
+            isDrawAllRunning = false;
+            syncActionButtonsState();
             if (res?.error) {
                 setStatus(res.error, false);
                 showToast({ type: "error", title: tr("notifyFailed"), message: res.error });
@@ -3675,8 +3353,8 @@ if (drawAllBtn) {
             showToast({ type: "success", title: tr("notifySuccess"), message: tr("notifyDrawCompleted") });
             void renderCache(getSelectedMall());
         } catch (err) {
-            drawAllBtn.disabled = false;
-            drawAllBtn.textContent = tr("drawAllBtn");
+            isDrawAllRunning = false;
+            syncActionButtonsState();
             setStatus(err.message);
             showToast({ type: "error", title: tr("notifyFailed"), message: err.message });
         }

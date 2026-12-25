@@ -11,11 +11,23 @@ const {
     getJwtExp,
     isJwtExpired,
     isExpiredTokenResponse,
+    isRateLimitResponse,
+    doesJwtAccountMatch,
+    isReloginTokenFresh,
+    translatePassportError,
     parseWebhookUrls,
+    isHttpUrl,
+    collectLeaderboardWebhookTargets,
+    computeLeaderboardLayout,
+    drawLeaderboardCard,
     buildWebhookBody,
     getWebhookPhotoEndpoint,
     buildDiscordImagePayload,
     getRewardIcons,
+    buildDrawRequest,
+    extractDrawResult,
+    normalizeWebpayRoles,
+    normalizeWebpayHistory,
     buildSingleDiscordRewardEmbed,
     getRoleDrawCount,
     getNextUtcResetTime,
@@ -978,7 +990,7 @@ test("extractAllAccountsDraws and hasAccountsWithDrawsLeft detect remaining draw
     assert.equal(hasAccountsWithDrawsLeft([]), false);
     assert.equal(hasAccountsWithDrawsLeft(null), false);
 
-    // 7. Verify background.js and popup.js use 'leaderboard.png' for Discord embed attachment
+    // 7. Verify background.js owns the single 'leaderboard.png' uploader and popup.js delegates to it
     const bgJs = fs.readFileSync(path.join(__dirname, "background.js"), "utf8");
     const popupJs = fs.readFileSync(path.join(__dirname, "popup.js"), "utf8");
     assert.ok(
@@ -986,8 +998,8 @@ test("extractAllAccountsDraws and hasAccountsWithDrawsLeft detect remaining draw
         "background.js must attach image as leaderboard.png to match Discord embed image.url"
     );
     assert.ok(
-        popupJs.includes('formData.append("files[0]", blob, "leaderboard.png")'),
-        "popup.js must attach image as leaderboard.png to match Discord embed image.url"
+        popupJs.includes('action: "sendLeaderboardWebhook"'),
+        "popup.js must delegate leaderboard webhook upload to background.js"
     );
 });
 
@@ -1096,4 +1108,380 @@ test("mergeReloginQueue seeds active relogin account and deduplicates queued ite
         { mall: "lilithstore", accountId: "l1" },
         { mall: "lilithstore", accountId: "l2" },
     ]);
+});
+
+test("buildDrawRequest builds claimRewards request for plutomall and legacy trigger for lilithstore", () => {
+    const role = { name: "Hero", avatar: "https://example.com/a.png", svrId: "1234", roleId: 51464702 };
+    const identifiers = { appId: "6626468", appUid: "81116" };
+
+    const plutoReq = buildDrawRequest("plutomall", role, identifiers, "event-jwt", "webpay-jwt");
+    assert.equal(plutoReq.url, "https://global-api.plutomall.com/webpay/activity/claimRewards");
+    assert.equal(plutoReq.options.method, "POST");
+    assert.equal(plutoReq.options.headers.token, "webpay-jwt");
+    assert.equal(plutoReq.options.headers.authorization, undefined);
+    assert.equal(plutoReq.options.mode, "cors");
+    assert.equal(plutoReq.options.credentials, "omit");
+    assert.deepEqual(JSON.parse(plutoReq.options.body), {
+        mallId: 38,
+        appId: 6626468,
+        appUid: 81116,
+        roleId: "51464702",
+        mallActivityId: 268,
+        componentId: STORE_CONFIG.plutomall.componentId,
+        action: "draw",
+        language: "en",
+    });
+
+    const lilithReq = buildDrawRequest("lilithstore", role, { appId: 2104267, appUid: 999 }, "event-jwt", null);
+    assert.equal(lilithReq.url, `https://plat-campaign-api.lilithgame.com/page/${STORE_CONFIG.lilithstore.pageId}/trigger`);
+    assert.equal(lilithReq.options.headers.authorization, "event-jwt");
+    assert.equal(lilithReq.options.headers.token, undefined);
+    const lilithBody = JSON.parse(lilithReq.options.body);
+    assert.equal(lilithBody.action, "drawing");
+    assert.equal(lilithBody.componentId, STORE_CONFIG.lilithstore.componentId);
+    assert.equal(lilithBody.role.roleId, 51464702);
+});
+
+test("extractDrawResult handles claimRewards and legacy trigger response shapes", () => {
+    const claimResp = {
+        code: 0,
+        data: {
+            result: { rewardId: "1986631555921117184", bonuses: [] },
+            card: {
+                mallActivityId: 268,
+                benefit: {
+                    lottery: {
+                        remainingDraws: 0,
+                        rewards: [
+                            {
+                                id: "1986631555921117184",
+                                name: "Equipment Material Choice Chest",
+                                icon: "https://example.com/chest.png",
+                            },
+                            {
+                                id: "9999999999999999999",
+                                name: "Mystery Gift",
+                                icon: "https://example.com/gift.png",
+                            },
+                        ],
+                    },
+                },
+            },
+        },
+        msg: "ok",
+    };
+    const parsedEn = extractDrawResult(claimResp, "en");
+    assert.equal(parsedEn.rewardId, "1986631555921117184");
+    assert.ok(parsedEn.reward && parsedEn.reward.length > 0);
+    assert.equal(parsedEn.remainingDraws, 0);
+
+    const icons = getRewardIcons(claimResp);
+    assert.equal(icons["1986631555921117184"], "https://example.com/chest.png");
+    assert.equal(icons["Equipment Material Choice Chest"], "https://example.com/chest.png");
+
+    // Unknown reward ID falls back to card.benefit.lottery.rewards[].name
+    const unknownIdResp = {
+        ...claimResp,
+        data: {
+            ...claimResp.data,
+            result: { rewardId: "9999999999999999999", bonuses: [] },
+            card: {
+                benefit: {
+                    lottery: {
+                        remainingDraws: 2,
+                        rewards: claimResp.data.card.benefit.lottery.rewards,
+                    },
+                },
+            },
+        },
+    };
+    const parsedUnknown = extractDrawResult(unknownIdResp, "en");
+    assert.equal(parsedUnknown.reward, "Mystery Gift");
+    assert.equal(parsedUnknown.remainingDraws, 2);
+
+    // Legacy shape
+    const legacyResp = { data: { reward: "500 Gems" } };
+    const parsedLegacy = extractDrawResult(legacyResp, "en");
+    assert.equal(parsedLegacy.rewardId, null);
+    assert.equal(parsedLegacy.reward, "500 Gems");
+    assert.equal(parsedLegacy.remainingDraws, null);
+});
+
+test("normalizeWebpayRoles maps webpay roleList fields to internal role format", () => {
+    const normalized = normalizeWebpayRoles([
+        {
+            roleId: "60200655",
+            serverId: 1155,
+            serverName: "1155",
+            appUid: 81116,
+            userName: "PlayerOne",
+            avatar: "https://example.com/p1.png",
+            lastLoginTime: 1798163742,
+        },
+        null,
+        { roleId: 51464702, serverId: 2000, userName: "Farm" },
+    ]);
+    assert.equal(normalized.length, 2);
+    assert.equal(normalized[0].roleId, "60200655");
+    assert.equal(normalized[0].name, "PlayerOne");
+    assert.equal(normalized[0].svrId, "1155");
+    assert.equal(normalized[0].svrName, "1155");
+    assert.equal(normalized[0].appUid, 81116);
+    assert.equal(normalized[0].avatar, "https://example.com/p1.png");
+    assert.equal(normalized[1].roleId, "51464702");
+    assert.equal(normalized[1].name, "Farm");
+    assert.equal(normalized[1].svrId, "2000");
+    assert.equal(normalized[1].avatar, "");
+    assert.equal(normalizeWebpayRoles(null), null);
+});
+
+test("getRoleDrawCount extracts remainingDraws from webpay activity cards response", () => {
+    const compId = STORE_CONFIG.plutomall.componentId;
+    const cardsResp = {
+        code: 0,
+        data: {
+            region: "VNM",
+            currency: "VND",
+            cards: [
+                {
+                    mallActivityId: 268,
+                    cardType: "benefit",
+                    benefit: {
+                        lottery: {
+                            componentId: compId,
+                            remainingDraws: 2,
+                            rewards: [],
+                        },
+                    },
+                },
+            ],
+        },
+        msg: "ok",
+    };
+    assert.equal(getRoleDrawCount(cardsResp, "plutomall"), 2);
+
+    // Falls back to mallActivityId when componentId differs
+    const byActivityResp = {
+        data: {
+            cards: [
+                {
+                    mallActivityId: 999,
+                    benefit: { lottery: { componentId: "other", remainingDraws: 9 } },
+                },
+                {
+                    mallActivityId: 268,
+                    benefit: { lottery: { componentId: "diff", remainingDraws: 4 } },
+                },
+            ],
+        },
+    };
+    assert.equal(getRoleDrawCount(byActivityResp, "plutomall"), 4);
+
+    // Empty cards returns 0
+    assert.equal(getRoleDrawCount({ data: { cards: [] } }, "plutomall"), 0);
+
+    // Invalid remainingDraws throws
+    assert.throws(() =>
+        getRoleDrawCount({
+            data: { cards: [{ mallActivityId: 268, benefit: { lottery: { componentId: compId, remainingDraws: -1 } } }] },
+        }, "plutomall")
+    );
+});
+
+test("normalizeWebpayHistory maps time/count to timestamp/num", () => {
+    const normalized = normalizeWebpayHistory({
+        code: 0,
+        data: {
+            total: 1,
+            list: [
+                {
+                    rewardId: "1986631555921117184",
+                    rewardName: "Equipment Material Choice Chest",
+                    rewardIcon: "https://example.com/chest.png",
+                    time: 1798170790,
+                    count: 2,
+                },
+                {
+                    rewardId: "1986632021321089024",
+                    rewardName: "200 Gems",
+                    timestamp: 1790000000,
+                    num: 3,
+                },
+            ],
+        },
+        msg: "ok",
+    });
+    assert.equal(normalized.data.list[0].timestamp, 1798170790);
+    assert.equal(normalized.data.list[0].num, 2);
+    assert.equal(normalized.data.list[0].rewardName, "Equipment Material Choice Chest");
+    assert.equal(normalized.data.list[1].timestamp, 1790000000);
+    assert.equal(normalized.data.list[1].num, 3);
+    assert.equal(normalizeWebpayHistory(null), null);
+});
+
+test("isRateLimitResponse detects Chinese, HTTP 429, and English rate limit responses", () => {
+    assert.equal(isRateLimitResponse({ code: 10001, msg: "访问次数超过限制" }), true);
+    assert.equal(isRateLimitResponse({ code: 429, msg: "error" }), true);
+    assert.equal(isRateLimitResponse({ ret: 1, message: "Too many requests, please retry" }), true);
+    assert.equal(isRateLimitResponse({ code: 0, msg: "查询成功" }), false);
+    assert.equal(isRateLimitResponse({ code: 401, msg: "token expired" }), false);
+    assert.equal(isRateLimitResponse(null), false);
+});
+
+test("doesJwtAccountMatch blocks mismatched email JWTs during relogin", () => {
+    const makeJwtWithAccount = account => `h.${btoa(JSON.stringify({ account, client_id: "gamepay_lglo" }))}.s`;
+    assert.equal(doesJwtAccountMatch(makeJwtWithAccount("userA@gmail.com"), "usera@gmail.com"), true);
+    assert.equal(doesJwtAccountMatch(makeJwtWithAccount("userA@gmail.com"), "userB@gmail.com"), false);
+    assert.equal(doesJwtAccountMatch(makeJwtWithAccount("userA@gmail.com"), "nonEmailUser"), true);
+    assert.equal(doesJwtAccountMatch("opaque-token", "userB@gmail.com"), true);
+});
+
+test("isReloginTokenFresh requires post-ready timestamp after account switch", () => {
+    assert.equal(isReloginTokenFresh(150, 100, 200, true), false);
+    assert.equal(isReloginTokenFresh(200, 100, 200, true), true);
+    assert.equal(isReloginTokenFresh(150, 100, 200, false), true);
+    assert.equal(isReloginTokenFresh(90, 100, 200, false), false);
+    assert.equal(isReloginTokenFresh(undefined, 100, 200, false), false);
+});
+
+test("relogin-interceptor and relogin.js prioritize /api/v2/passport-login/password and cancel on failure", () => {
+    const interceptor = fs.readFileSync(path.join(__dirname, "relogin-interceptor.js"), "utf8");
+    const reloginJs = fs.readFileSync(path.join(__dirname, "relogin.js"), "utf8");
+    assert.ok(interceptor.includes("/api/v2/passport-login/password"));
+    assert.ok(interceptor.includes('this.responseType === "json"'));
+    assert.ok(reloginJs.includes('const PASSWORD_LOGIN_ENDPOINT = "/api/v2/passport-login/password"'));
+    assert.ok(reloginJs.includes("latestApiResponse = null;"));
+    assert.ok(reloginJs.includes("parsePassportLoginResponse"));
+    assert.ok(reloginJs.includes("await reportFinished(false, outcome.error)"));
+    assert.ok(reloginJs.includes("100024"));
+
+    // Extract and run parsePassportLoginResponse against real error payload
+    const fnMatch = reloginJs.match(/function parsePassportLoginResponse[\s\S]*?\n\}/);
+    assert.ok(fnMatch, "parsePassportLoginResponse function must be extractable");
+    const parseFn = new Function(`return (${fnMatch[0]})`)();
+    assert.deepEqual(
+        parseFn({
+            url: "https://passport-global-api.lilithgame.com/api/v2/passport-login/password",
+            status: 200,
+            data: { msg: "password validate failed", code: 100024 },
+        }),
+        { success: false, error: "password validate failed" }
+    );
+    assert.deepEqual(
+        parseFn({
+            url: "https://passport-global-api.lilithgame.com/api/v2/passport-login/password",
+            status: 200,
+            data: { msg: "ok", code: 0 },
+        }),
+        { success: true }
+    );
+    // HTTP 200 without an explicit code must not falsely resolve as login success
+    assert.equal(
+        parseFn({
+            url: "https://passport-global-api.lilithgame.com/api/v2/passport-login/password",
+            status: 200,
+            data: { need_captcha: true },
+        }),
+        null
+    );
+    // postMessage must target same origin instead of wildcard "*"
+    assert.ok(interceptor.includes("window.location.origin"));
+    assert.equal(interceptor.includes('}, "*");'), false);
+});
+
+test("translatePassportError formats passport errors in EN and VI", () => {
+    assert.equal(
+        translatePassportError("password validate failed", "en"),
+        "Incorrect password. Please check your password and try again."
+    );
+    assert.equal(
+        translatePassportError("password validate failed", "vi"),
+        "Mật khẩu không đúng. Vui lòng kiểm tra lại mật khẩu."
+    );
+    assert.equal(
+        translatePassportError("account not register", "en"),
+        "Account is not registered. Please check your email/username."
+    );
+    assert.equal(
+        translatePassportError("account not register", "vi"),
+        "Tài khoản chưa được đăng ký. Vui lòng kiểm tra lại email/tài khoản."
+    );
+    assert.equal(
+        translatePassportError("Login request timed out without confirmation", "vi"),
+        "Yêu cầu đăng nhập quá thời gian chờ xác nhận."
+    );
+    assert.equal(translatePassportError("custom server error", "en"), "custom server error");
+    assert.equal(translatePassportError("", "vi"), "Lỗi không xác định");
+});
+
+test("popup locks draw, draw all, and refresh while get token session is active", () => {
+    const popupJs = fs.readFileSync(path.join(__dirname, "popup.js"), "utf8");
+    assert.ok(popupJs.includes("function syncActionButtonsState()"), "syncActionButtonsState must be defined");
+    assert.ok(popupJs.includes('if (areaName === "session")'), "popup must watch session storage for relogin completion");
+    assert.ok(popupJs.includes("if (isCaptureLoading) return;"), "action handlers must guard against running during get token");
+    assert.ok(popupJs.includes("refreshCharsBtnEl.disabled = locked"), "refresh button must lock while getting token");
+    assert.ok(popupJs.includes("drawNowBtnEl.disabled = locked"), "draw button must lock while getting token");
+    assert.ok(popupJs.includes("drawAllBtnEl.disabled = locked"), "draw all button must lock while getting token");
+});
+
+test("isHttpUrl accepts only http/https URLs", () => {
+    assert.equal(isHttpUrl("https://example.com/a.png"), true);
+    assert.equal(isHttpUrl("http://example.com/a.png"), true);
+    assert.equal(isHttpUrl("javascript:alert(1)"), false);
+    assert.equal(isHttpUrl("data:image/png;base64,abc"), false);
+    assert.equal(isHttpUrl("not-a-url"), false);
+    assert.equal(isHttpUrl(""), false);
+});
+
+test("collectLeaderboardWebhookTargets respects per-channel toggles and legacy fallback", () => {
+    const base = {
+        discordWebhookUrl: "https://discord.com/api/webhooks/1/a",
+        telegramWebhookUrl: "https://api.telegram.org/botX/sendMessage?chat_id=1",
+        discordWebhookEnabled: false,
+        telegramWebhookEnabled: true,
+    };
+    assert.deepEqual(
+        collectLeaderboardWebhookTargets(base, { requireChannelEnabled: true }),
+        [{ type: "telegram", url: base.telegramWebhookUrl }]
+    );
+    assert.deepEqual(
+        collectLeaderboardWebhookTargets({ ...base, discordWebhookEnabled: true }, { sendTelegram: false, requireChannelEnabled: true }),
+        [{ type: "discord", url: base.discordWebhookUrl }]
+    );
+    assert.deepEqual(
+        collectLeaderboardWebhookTargets({
+            webhookEnabled: true,
+            webhookUrl: "https://discord.com/api/webhooks/2/b",
+        }, { requireChannelEnabled: true }),
+        [{ type: "discord", url: "https://discord.com/api/webhooks/2/b" }]
+    );
+});
+
+test("decryptJsonWithPassphrase rejects out-of-range PBKDF2 iteration counts", async () => {
+    const encrypted = await encryptJsonWithPassphrase({ ok: true }, "secret-pass");
+    await assert.rejects(() => decryptJsonWithPassphrase({ ...encrypted, iterations: 1 }, "secret-pass"));
+    await assert.rejects(() => decryptJsonWithPassphrase({ ...encrypted, iterations: 999999999 }, "secret-pass"));
+    assert.deepEqual(await decryptJsonWithPassphrase(encrypted, "secret-pass"), { ok: true });
+});
+
+test("computeLeaderboardLayout and drawLeaderboardCard render without throwing", () => {
+    const ranked = [
+        { roleId: "1", name: "First", svrId: "1155", score: 100, rewards: { "200 Gems": 1 } },
+        { roleId: "2", name: "Second", svrId: "1155", score: 80, rewards: { "3-Hour Speedup": 1 } },
+        { roleId: "3", name: "Third", svrId: "1155", score: 60, rewards: {} },
+        { roleId: "4", name: "Fourth", svrId: "1155", score: 40, rewards: { "200 Gems": 1 } },
+    ];
+    const layout = computeLeaderboardLayout(ranked);
+    assert.equal(layout.slots.map(s => s.rank).join(","), "2,1,3");
+    assert.equal(layout.runnersUp.length, 1);
+
+    const noop = () => {};
+    const mockCtx = {
+        scale: noop, fillRect: noop, beginPath: noop, moveTo: noop, lineTo: noop,
+        arcTo: noop, arc: noop, closePath: noop, stroke: noop, fill: noop,
+        fillText: noop, save: noop, restore: noop, clip: noop, drawImage: noop,
+        createRadialGradient: () => ({ addColorStop: noop }),
+        createLinearGradient: () => ({ addColorStop: noop }),
+    };
+    assert.doesNotThrow(() => drawLeaderboardCard(mockCtx, layout, "2026-12-25", "en"));
 });

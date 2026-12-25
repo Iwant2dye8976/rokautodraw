@@ -438,6 +438,7 @@ const TRANSLATIONS = {
         logPausedTimeout: "Paused to avoid execution timeout; click draw again to continue.",
         rewardFallback: "Reward {id}",
         missingRewardInfoError: "Draw response missing reward information",
+        missingWebpayTokenError: "Missing Plutomall draw token. Please open Plutomall or relogin to capture it.",
         logOutOfDrawsWithReason: "[{name}] Out of draws ({error})",
         logTokenExpiredStopDraw: "[{name}] Token expired, stopping draw: {error}",
         logNoDrawsLeftForRole: "[{name}] No draws left",
@@ -455,6 +456,9 @@ const TRANSLATIONS = {
         reloginSuccessStatus: "Logged into {store} successfully",
         reloginFailedStatus: "{store} login failed: {error}",
         reloginFailedNotificationTitle: "{store} login failed",
+        loginErrorWrongPassword: "Incorrect password. Please check your password and try again.",
+        loginErrorAccountNotRegistered: "Account is not registered. Please check your email/username.",
+        loginErrorTimeout: "Login request timed out without confirmation.",
         unknownError: "Unknown error",
         noValidWebhookUrlError: "No valid webhook URL configured.",
         webhookTestMessage: "[ROK Auto] Webhook connection test successful!",
@@ -883,6 +887,7 @@ const TRANSLATIONS = {
         logPausedTimeout: "Đã tạm dừng để tránh quá thời gian chạy; có thể bấm quay lại để tiếp tục.",
         rewardFallback: "Phần thưởng {id}",
         missingRewardInfoError: "Phản hồi quay thưởng thiếu thông tin phần thưởng",
+        missingWebpayTokenError: "Thiếu token quay thưởng Plutomall. Vui lòng mở Plutomall hoặc đăng nhập lại để lấy token.",
         logOutOfDrawsWithReason: "[{name}] Đã hết lượt quay ({error})",
         logTokenExpiredStopDraw: "[{name}] Token đã hết hạn, dừng quay: {error}",
         logNoDrawsLeftForRole: "[{name}] Không còn lượt quay nào",
@@ -900,6 +905,9 @@ const TRANSLATIONS = {
         reloginSuccessStatus: "Đăng nhập {store} thành công",
         reloginFailedStatus: "Đăng nhập {store} thất bại: {error}",
         reloginFailedNotificationTitle: "Đăng nhập {store} thất bại",
+        loginErrorWrongPassword: "Mật khẩu không đúng. Vui lòng kiểm tra lại mật khẩu.",
+        loginErrorAccountNotRegistered: "Tài khoản chưa được đăng ký. Vui lòng kiểm tra lại email/tài khoản.",
+        loginErrorTimeout: "Yêu cầu đăng nhập quá thời gian chờ xác nhận.",
         unknownError: "Lỗi không xác định",
         noValidWebhookUrlError: "Chưa có URL webhook nào hợp lệ.",
         webhookTestMessage: "[ROK Auto] Kiểm tra kết nối Webhook thành công!",
@@ -986,6 +994,13 @@ const STORE_CONFIG = {
     plutomall: {
         pageId: "1986696212380155904",
         componentId: "1986690045431939073",
+        rolesApiUrl: "https://global-api.plutomall.com/webpay/user/roles",
+        cardsApiUrl: "https://global-api.plutomall.com/webpay/activity/cards",
+        drawApiUrl: "https://global-api.plutomall.com/webpay/activity/claimRewards",
+        historyApiUrl: "https://global-api.plutomall.com/webpay/activity/rewardRecords",
+        mallId: 38,
+        mallActivityId: 268,
+        defaultAppId: 6626468,
     },
     lilithstore: {
         pageId: "1986695937787461632",
@@ -1051,10 +1066,415 @@ function isExpiredTokenResponse(json) {
     return /token.{0,30}(expired|invalid|timeout|过期|失效|无效)|(?:expired|invalid|timeout|过期|失效|无效).{0,30}token|unauthori[sz]ed|not\s*login|user\s*not\s*login|session\s*expired|login\s*expired|auth\s*fail/i.test(message);
 }
 
+function isRateLimitResponse(json) {
+    const rawCode = json?.code ?? json?.ret ?? json?.status;
+    if (rawCode !== undefined && rawCode !== null && Number(rawCode) === 429) {
+        return true;
+    }
+    const message = `${json?.msg ?? ""} ${json?.message ?? ""}`;
+    return /访问次数超过限制|rate\s*limit|too many requests|frequent|quá nhiều yêu cầu|vượt quá giới hạn/i.test(message);
+}
+
+function doesJwtAccountMatch(token, expectedUsername) {
+    const expected = typeof expectedUsername === "string" ? expectedUsername.trim().toLowerCase() : "";
+    const payload = parseJwtPayload(token);
+    const actual = typeof payload?.account === "string" ? payload.account.trim().toLowerCase() : "";
+    if (!expected || !actual || !expected.includes("@") || !actual.includes("@")) {
+        return true;
+    }
+    return expected === actual;
+}
+
+function isReloginTokenFresh(tokenTimestamp, startedAt, readyAt, didAccountSwitch = false) {
+    if (!Number.isFinite(tokenTimestamp)) return false;
+    const minTimestamp = didAccountSwitch && Number.isFinite(readyAt) ? readyAt : startedAt;
+    return Number.isFinite(minTimestamp) && tokenTimestamp >= minTimestamp;
+}
+
+function translatePassportError(rawError, lang = DEFAULT_LANGUAGE) {
+    const text = String(rawError ?? "").trim();
+    if (!text) return t("unknownError", {}, lang);
+    if (/password\s*validate\s*failed|incorrect\s*password|wrong\s*password|invalid.{0,15}password|code\s*100024|密码错误|账号或密码错误|sai mật khẩu|mật khẩu không đúng/i.test(text)) {
+        return t("loginErrorWrongPassword", {}, lang);
+    }
+    if (/account\s*not\s*register|not\s*registered|account.{0,15}not\s*exist|user.{0,15}not\s*exist|账号不存在|未注册|chưa được đăng ký/i.test(text)) {
+        return t("loginErrorAccountNotRegistered", {}, lang);
+    }
+    if (/login request timed out without confirmation/i.test(text)) {
+        return t("loginErrorTimeout", {}, lang);
+    }
+    return text;
+}
+
 function parseWebhookUrls(rawInput) {
     if (!rawInput) return [];
     const lines = Array.isArray(rawInput) ? rawInput : String(rawInput).split("\n");
     return [...new Set(lines.map(u => String(u).trim()).filter(u => u.startsWith("http")))];
+}
+
+function isHttpUrl(rawUrl) {
+    if (!rawUrl || typeof rawUrl !== "string") return false;
+    try {
+        const parsed = new URL(rawUrl.trim());
+        return parsed.protocol === "https:" || parsed.protocol === "http:";
+    } catch {
+        return false;
+    }
+}
+
+function collectLeaderboardWebhookTargets(storage, {
+    sendDiscord = true,
+    sendTelegram = true,
+    requireChannelEnabled = true,
+} = {}) {
+    const src = storage && typeof storage === "object" ? storage : {};
+    const discordUrls = [...new Set([
+        ...parseWebhookUrls(src.discordWebhookUrl),
+        ...parseWebhookUrls(src.webhookUrl).filter(u => u.includes("discord.com") || u.includes("discordapp.com")),
+    ])];
+    const telegramUrls = [...new Set([
+        ...parseWebhookUrls(src.telegramWebhookUrl),
+        ...parseWebhookUrls(src.webhookUrl).filter(u => u.includes("api.telegram.org")),
+    ])];
+    const legacyFallback = src.discordWebhookEnabled === undefined &&
+        src.telegramWebhookEnabled === undefined &&
+        src.webhookEnabled === true;
+
+    const allowDiscord = sendDiscord && (
+        requireChannelEnabled
+            ? (src.discordWebhookEnabled === true || legacyFallback)
+            : (src.discordWebhookEnabled === true || discordUrls.length > 0)
+    );
+    const allowTelegram = sendTelegram && (
+        requireChannelEnabled
+            ? (src.telegramWebhookEnabled === true || legacyFallback)
+            : (src.telegramWebhookEnabled === true || telegramUrls.length > 0)
+    );
+
+    const targets = [];
+    if (allowDiscord) {
+        for (const url of discordUrls) targets.push({ type: "discord", url });
+    }
+    if (allowTelegram) {
+        for (const url of telegramUrls) targets.push({ type: "telegram", url });
+    }
+    return targets;
+}
+
+function drawRoundRect(ctx, x, y, w, h, r) {
+    if (typeof ctx.roundRect === "function") {
+        ctx.beginPath();
+        ctx.roundRect(x, y, w, h, r);
+        return;
+    }
+    ctx.beginPath();
+    ctx.moveTo(x + r, y);
+    ctx.arcTo(x + w, y, x + w, y + h, r);
+    ctx.arcTo(x + w, y + h, x, y + h, r);
+    ctx.arcTo(x, y + h, x, y, r);
+    ctx.arcTo(x, y, x + w, y, r);
+    ctx.closePath();
+}
+
+function computeLeaderboardLayout(ranked) {
+    const top3 = ranked.slice(0, 3);
+    const runnersUp = ranked.slice(3, 8);
+    const dpr = 2;
+    const baseW = 680;
+    const headerH = 104;
+    const podiumH = top3.length > 0 ? 275 : 80;
+    const runnersH = runnersUp.length > 0 ? 46 + (runnersUp.length * 44) : 0;
+    const footerH = 50;
+    const baseH = headerH + podiumH + runnersH + footerH;
+    const slots = [];
+    if (top3.length >= 2) slots.push({ rank: 2, char: top3[1] });
+    if (top3.length >= 1) slots.push({ rank: 1, char: top3[0] });
+    if (top3.length >= 3) slots.push({ rank: 3, char: top3[2] });
+    return { top3, runnersUp, slots, dpr, baseW, baseH };
+}
+
+function drawLeaderboardCard(ctx, layout, weekKey, lang, {
+    slotAvatars = [],
+    slotRewardImgs = [],
+    closeAvatars = false,
+} = {}) {
+    const { top3, runnersUp, slots, dpr, baseW, baseH } = layout;
+    const fontSans = "-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif";
+    ctx.scale(dpr, dpr);
+
+    // 1. Background
+    ctx.fillStyle = "#181715";
+    ctx.fillRect(0, 0, baseW, baseH);
+
+    const glow = ctx.createRadialGradient(baseW / 2, 40, 20, baseW / 2, 40, 340);
+    glow.addColorStop(0, "rgba(204, 120, 92, 0.14)");
+    glow.addColorStop(1, "rgba(24, 23, 21, 0)");
+    ctx.fillStyle = glow;
+    ctx.fillRect(0, 0, baseW, baseH);
+
+    ctx.strokeStyle = "#2d2a26";
+    ctx.lineWidth = 1;
+    drawRoundRect(ctx, 1, 1, baseW - 2, baseH - 2, 12);
+    ctx.stroke();
+
+    // 2. Header
+    ctx.fillStyle = "#252320";
+    drawRoundRect(ctx, 28, 22, 120, 22, 11);
+    ctx.fill();
+    ctx.strokeStyle = "#3d3a35";
+    drawRoundRect(ctx, 28, 22, 120, 22, 11);
+    ctx.stroke();
+
+    ctx.fillStyle = "#cc785c";
+    ctx.font = `bold 10px ${fontSans}`;
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText("ROK WEEKLY AUTO", 88, 33);
+
+    ctx.textAlign = "left";
+    ctx.textBaseline = "alphabetic";
+    ctx.fillStyle = "#faf9f5";
+    ctx.font = `bold 20px ${fontSans}`;
+    const titleText = t("shareModalTitle", {}, lang) || "Weekly Luck Leaderboard";
+    ctx.fillText(titleText, 28, 70);
+
+    ctx.fillStyle = "#a09d96";
+    ctx.font = `12px ${fontSans}`;
+    const metaText = `Week: ${weekKey} • ${t("leaderboardMeta", {}, lang) || "Resets Friday 00:05 UTC"}`;
+    ctx.fillText(metaText, 28, 88);
+
+    ctx.strokeStyle = "#282623";
+    ctx.beginPath();
+    ctx.moveTo(28, 102);
+    ctx.lineTo(baseW - 28, 102);
+    ctx.stroke();
+
+    let curY = 115;
+
+    // 3. Podium Top 3
+    if (top3.length > 0) {
+        const colW = 180;
+        const gap = 20;
+        const totalPodiumW = (slots.length * colW) + ((slots.length - 1) * gap);
+        const startX = (baseW - totalPodiumW) / 2;
+
+        const rankColors = {
+            1: { main: "#d97706", grad1: "rgba(217, 119, 6, 0.28)", grad2: "rgba(37, 35, 32, 0.95)", border: "#d97706", height: 86 },
+            2: { main: "#94a3b8", grad1: "rgba(148, 163, 184, 0.22)", grad2: "rgba(37, 35, 32, 0.95)", border: "#64748b", height: 68 },
+            3: { main: "#cc785c", grad1: "rgba(204, 120, 92, 0.22)", grad2: "rgba(37, 35, 32, 0.95)", border: "#a9583e", height: 54 },
+        };
+
+        const podiumBaseline = curY + 248;
+
+        for (let i = 0; i < slots.length; i++) {
+            const slot = slots[i];
+            const cfg = rankColors[slot.rank];
+            const x = startX + (i * (colW + gap));
+            const pTop = podiumBaseline - cfg.height;
+
+            const pedGrad = ctx.createLinearGradient(x, pTop, x, podiumBaseline);
+            pedGrad.addColorStop(0, cfg.grad1);
+            pedGrad.addColorStop(1, cfg.grad2);
+            ctx.fillStyle = pedGrad;
+            drawRoundRect(ctx, x, pTop, colW, cfg.height, 8);
+            ctx.fill();
+            ctx.strokeStyle = cfg.border;
+            ctx.lineWidth = 1.2;
+            drawRoundRect(ctx, x, pTop, colW, cfg.height, 8);
+            ctx.stroke();
+
+            const topRewards = getTopCharacterRewards(slot.char.rewards, 3);
+            const rewImgs = slotRewardImgs[i] || [];
+            if (topRewards.length > 0) {
+                if (rewImgs.some(Boolean)) {
+                    const badgeW = 50;
+                    const badgeH = 24;
+                    const totalBadgesW = (topRewards.length * badgeW) + ((topRewards.length - 1) * 6);
+                    let rx = x + ((colW - totalBadgesW) / 2);
+                    const ry = pTop + 10;
+                    for (let rIdx = 0; rIdx < topRewards.length; rIdx++) {
+                        const r = topRewards[rIdx];
+                        const rImg = rewImgs[rIdx];
+                        ctx.fillStyle = "#181715";
+                        drawRoundRect(ctx, rx, ry, badgeW, badgeH, 12);
+                        ctx.fill();
+                        ctx.strokeStyle = "#383530";
+                        ctx.lineWidth = 1;
+                        drawRoundRect(ctx, rx, ry, badgeW, badgeH, 12);
+                        ctx.stroke();
+
+                        if (rImg) {
+                            ctx.drawImage(rImg, rx + 3, ry + 2, 20, 20);
+                        }
+                        ctx.fillStyle = "#faf9f5";
+                        ctx.font = "bold 10px monospace";
+                        ctx.textAlign = "left";
+                        ctx.textBaseline = "middle";
+                        ctx.fillText(`x${r.count}`, rx + 26, ry + 12);
+                        rx += badgeW + 6;
+                    }
+                } else {
+                    const rewStr = topRewards.map(r => `x${r.count} ${translateRewardName(r.name, lang)}`).join(" • ");
+                    ctx.fillStyle = "#e8e0d2";
+                    ctx.font = `9.5px ${fontSans}`;
+                    ctx.textAlign = "center";
+                    ctx.textBaseline = "alphabetic";
+                    ctx.fillText(rewStr.length > 28 ? rewStr.slice(0, 26) + "…" : rewStr, x + (colW / 2), pTop + 22);
+                }
+            }
+
+            const pillW = 82;
+            const pillH = 19;
+            const pillX = x + ((colW - pillW) / 2);
+            const pillY = podiumBaseline - 25;
+            ctx.fillStyle = "#181715";
+            drawRoundRect(ctx, pillX, pillY, pillW, pillH, 9.5);
+            ctx.fill();
+            ctx.strokeStyle = cfg.border;
+            ctx.lineWidth = 1;
+            drawRoundRect(ctx, pillX, pillY, pillW, pillH, 9.5);
+            ctx.stroke();
+
+            ctx.fillStyle = cfg.main;
+            ctx.font = "bold 10px monospace";
+            ctx.textAlign = "center";
+            ctx.textBaseline = "middle";
+            ctx.fillText(`${Number(slot.char.score).toLocaleString()} pts`, x + (colW / 2), pillY + 9.5);
+
+            const avatarR = slot.rank === 1 ? 26 : 22;
+            const avatarX = x + (colW / 2);
+            const avatarY = pTop - 44 - avatarR;
+
+            ctx.fillStyle = cfg.main;
+            ctx.font = `bold ${slot.rank === 1 ? 16 : 14}px sans-serif`;
+            ctx.textAlign = "center";
+            ctx.textBaseline = "middle";
+            ctx.fillText(slot.rank === 1 ? "👑" : (slot.rank === 2 ? "🥈" : "🥉"), avatarX, avatarY - avatarR - 11);
+
+            ctx.beginPath();
+            ctx.arc(avatarX, avatarY, avatarR + 2.5, 0, Math.PI * 2);
+            ctx.fillStyle = cfg.main;
+            ctx.fill();
+
+            ctx.beginPath();
+            ctx.arc(avatarX, avatarY, avatarR, 0, Math.PI * 2);
+            ctx.fillStyle = "#252320";
+            ctx.fill();
+
+            const avatarImg = slotAvatars[i];
+            if (avatarImg) {
+                ctx.save();
+                ctx.beginPath();
+                ctx.arc(avatarX, avatarY, avatarR, 0, Math.PI * 2);
+                ctx.clip();
+                ctx.drawImage(avatarImg, avatarX - avatarR, avatarY - avatarR, avatarR * 2, avatarR * 2);
+                ctx.restore();
+                if (closeAvatars && typeof avatarImg.close === "function") avatarImg.close();
+            } else {
+                const initials = getInitials(slot.char.name);
+                ctx.fillStyle = "#faf9f5";
+                ctx.font = `bold ${slot.rank === 1 ? 16 : 13}px ${fontSans}`;
+                ctx.textAlign = "center";
+                ctx.textBaseline = "middle";
+                ctx.fillText(initials, avatarX, avatarY);
+            }
+
+            ctx.fillStyle = cfg.main;
+            drawRoundRect(ctx, avatarX - 14, avatarY + avatarR - 7, 28, 15, 7.5);
+            ctx.fill();
+            ctx.fillStyle = "#ffffff";
+            ctx.font = "bold 9.5px monospace";
+            ctx.textAlign = "center";
+            ctx.textBaseline = "middle";
+            ctx.fillText(`#${slot.rank}`, avatarX, avatarY + avatarR + 0.5);
+
+            ctx.fillStyle = "#faf9f5";
+            ctx.font = `bold 12px ${fontSans}`;
+            ctx.textAlign = "center";
+            ctx.textBaseline = "middle";
+            const cName = slot.char.name || slot.char.roleId;
+            const cNameTrunc = cName.length > 18 ? cName.slice(0, 16) + "…" : cName;
+            ctx.fillText(cNameTrunc, avatarX, pTop - 22);
+
+            const svrStr = slot.char.svrId ? `#${slot.char.svrId}` : "";
+            if (svrStr) {
+                ctx.fillStyle = "#a09d96";
+                ctx.font = `10px ${fontSans}`;
+                ctx.fillText(svrStr, avatarX, pTop - 9);
+            }
+        }
+        curY = podiumBaseline + 16;
+    }
+
+    // 4. Runners-up (Ranks 4 to 8)
+    if (runnersUp.length > 0) {
+        ctx.textAlign = "left";
+        ctx.fillStyle = "#a09d96";
+        ctx.font = `bold 11px ${fontSans}`;
+        const runnersTitle = t("runnersUp", {}, lang) || "RUNNERS-UP";
+        ctx.fillText(runnersTitle.toUpperCase(), 32, curY + 14);
+        curY += 24;
+
+        runnersUp.forEach((runner, idx) => {
+            const rankNum = idx + 4;
+            const rowX = 28;
+            const rowW = baseW - 56;
+            const rowH = 36;
+
+            ctx.fillStyle = "#1f1e1b";
+            drawRoundRect(ctx, rowX, curY, rowW, rowH, 6);
+            ctx.fill();
+            ctx.strokeStyle = "#2d2a26";
+            ctx.lineWidth = 1;
+            drawRoundRect(ctx, rowX, curY, rowW, rowH, 6);
+            ctx.stroke();
+
+            ctx.fillStyle = "#cc785c";
+            ctx.font = "bold 11px monospace";
+            ctx.textAlign = "left";
+            ctx.fillText(`#${rankNum}`, rowX + 12, curY + 22);
+
+            ctx.fillStyle = "#faf9f5";
+            ctx.font = `bold 11px ${fontSans}`;
+            const svrText = runner.svrId ? ` (#${runner.svrId})` : "";
+            const fullName = `${runner.name || runner.roleId}${svrText}`;
+            ctx.fillText(fullName.length > 25 ? fullName.slice(0, 23) + "…" : fullName, rowX + 44, curY + 22);
+
+            const topRew = getTopCharacterRewards(runner.rewards, 2);
+            if (topRew.length > 0) {
+                const rewStr = topRew.map(r => `x${r.count} ${translateRewardName(r.name, lang)}`).join(", ");
+                ctx.fillStyle = "#8e8b82";
+                ctx.font = `10px ${fontSans}`;
+                ctx.fillText(rewStr.length > 30 ? rewStr.slice(0, 28) + "…" : rewStr, rowX + 240, curY + 22);
+            }
+
+            ctx.fillStyle = "#252320";
+            drawRoundRect(ctx, rowX + rowW - 84, curY + 7, 72, 22, 11);
+            ctx.fill();
+            ctx.fillStyle = "#cc785c";
+            ctx.font = "bold 10.5px monospace";
+            ctx.textAlign = "center";
+            ctx.fillText(`${Number(runner.score).toLocaleString()} pts`, rowX + rowW - 48, curY + 22);
+
+            curY += rowH + 6;
+        });
+    }
+
+    // 5. Footer
+    ctx.strokeStyle = "#282623";
+    ctx.beginPath();
+    ctx.moveTo(28, baseH - 36);
+    ctx.lineTo(baseW - 28, baseH - 36);
+    ctx.stroke();
+
+    ctx.textAlign = "left";
+    ctx.fillStyle = "#6c6a64";
+    ctx.font = `10px ${fontSans}`;
+    ctx.fillText("Rise of Kingdoms Weekly Auto • https://github.com/Iwant2dye8976/rokautodraw", 28, baseH - 18);
+
+    ctx.textAlign = "right";
+    const dateStr = new Date().toISOString().slice(0, 10);
+    ctx.fillText(dateStr, baseW - 28, baseH - 18);
 }
 
 function buildWebhookBody(webhookUrl, text, discordPayload = null) {
@@ -1086,6 +1506,115 @@ function buildDiscordImagePayload(title, caption) {
             image: { url: "attachment://leaderboard.png" },
             footer: { text: "ROK Weekly Auto" }
         }]
+    };
+}
+
+function buildDrawRequest(mall, role, identifiers, token, webpayToken, lang = DEFAULT_LANGUAGE, drawApiBase = "https://plat-campaign-api.lilithgame.com") {
+    const config = STORE_CONFIG[mall];
+    if (!config) {
+        throw new Error(`Unknown store: ${mall}`);
+    }
+    if (config.drawApiUrl) {
+        return {
+            url: config.drawApiUrl,
+            options: {
+                method: "POST",
+                headers: {
+                    accept: "application/json, text/plain, */*",
+                    "content-type": "application/json",
+                    token: webpayToken,
+                },
+                body: JSON.stringify({
+                    mallId: Number(config.mallId),
+                    appId: Number(identifiers.appId),
+                    appUid: Number(identifiers.appUid),
+                    roleId: String(role.roleId),
+                    mallActivityId: Number(config.mallActivityId),
+                    componentId: String(config.componentId),
+                    action: "draw",
+                    language: "en",
+                }),
+                mode: "cors",
+                credentials: "omit",
+            },
+        };
+    }
+    const rolePayload = {
+        name: role.name, avatar: role.avatar,
+        svrId: role.svrId, svrName: "", roleId: role.roleId,
+        gmEnvId: "", bbxRegion: "global",
+        appId: identifiers.appId, appUid: identifiers.appUid
+    };
+    return {
+        url: `${drawApiBase}/page/${config.pageId}/trigger`,
+        options: {
+            method: "POST",
+            headers: {
+                authorization: token,
+                accept: "application/json",
+                "content-type": "application/json;charset=UTF-8"
+            },
+            body: JSON.stringify({
+                language: "en",
+                role: rolePayload,
+                componentId: config.componentId,
+                action: "drawing",
+                params: {}
+            })
+        },
+    };
+}
+
+function extractDrawResult(result, lang = DEFAULT_LANGUAGE) {
+    const rewardId = result?.data?.result?.rewardId ?? result?.data?.rewardId ?? null;
+    const rewardIdStr = rewardId !== null && rewardId !== undefined ? String(rewardId) : null;
+    const lottery = result?.data?.card?.benefit?.lottery;
+    const lotteryRewards = Array.isArray(lottery?.rewards) ? lottery.rewards : [];
+    const matchedLotteryReward = rewardIdStr
+        ? lotteryRewards.find(item => item && String(item.id) === rewardIdStr)
+        : null;
+    const reward = (rewardIdStr ? getRewardNameById(rewardIdStr, lang) : null) ||
+        (matchedLotteryReward?.name ? translateRewardName(matchedLotteryReward.name, lang) : null) ||
+        (result?.data?.reward ? translateRewardName(result.data.reward, lang) : null) ||
+        (rewardIdStr ? t("rewardFallback", { id: rewardIdStr }, lang) : null);
+    const rawRemaining = lottery?.remainingDraws;
+    const numericRemaining = rawRemaining !== undefined && rawRemaining !== null ? Number(rawRemaining) : NaN;
+    const remainingDraws = Number.isFinite(numericRemaining) ? Math.max(0, numericRemaining) : null;
+    return {
+        rewardId: rewardIdStr,
+        reward,
+        remainingDraws,
+    };
+}
+
+function normalizeWebpayRoles(roleList) {
+    if (!Array.isArray(roleList)) return null;
+    return roleList
+        .filter(r => r && r.roleId !== undefined && r.roleId !== null)
+        .map(r => ({
+            ...r,
+            roleId: String(r.roleId),
+            name: r.name ?? r.userName ?? "",
+            svrId: String(r.svrId ?? r.serverId ?? ""),
+            svrName: r.svrName ?? r.serverName ?? "",
+            avatar: r.avatar || "",
+        }));
+}
+
+function normalizeWebpayHistory(json) {
+    if (!json || typeof json !== "object") return json;
+    const list = json?.data?.list;
+    if (!Array.isArray(list)) return json;
+    return {
+        ...json,
+        data: {
+            ...json.data,
+            list: list.map(item => ({
+                ...item,
+                timestamp: item?.timestamp ?? item?.time ?? null,
+                num: item?.num ?? item?.count ?? 1,
+            })),
+        },
     };
 }
 
@@ -1158,6 +1687,38 @@ function getRoleDrawCount(manifest, mall, lang = DEFAULT_LANGUAGE) {
     const componentId = STORE_CONFIG[mall]?.componentId;
     if (!componentId || !manifest || typeof manifest !== "object") {
         throw new Error(t("invalidManifestError", { store: STORE_NAMES[mall] }, lang));
+    }
+
+    const cards = manifest?.data?.cards;
+    if (Array.isArray(cards)) {
+        const targetActivityId = STORE_CONFIG[mall]?.mallActivityId;
+        const hasRemaining = lottery =>
+            lottery && Object.prototype.hasOwnProperty.call(lottery, "remainingDraws");
+        const lotteries = cards.map(card => ({
+            mallActivityId: card?.mallActivityId,
+            lottery: card?.benefit?.lottery,
+        })).filter(entry => hasRemaining(entry.lottery));
+
+        const matchingByComponent = lotteries.filter(
+            entry => String(entry.lottery.componentId) === componentId
+        );
+        const matchingByActivity = matchingByComponent.length > 0
+            ? matchingByComponent
+            : lotteries.filter(
+                entry => targetActivityId !== undefined && Number(entry.mallActivityId) === Number(targetActivityId)
+            );
+        const candidates = matchingByActivity.length > 0 ? matchingByActivity : lotteries;
+        if (candidates.length === 0) return 0;
+
+        const rawCount = candidates[0].lottery.remainingDraws;
+        if (typeof rawCount === "string" && rawCount.trim() === "") {
+            throw new Error(t("invalidDrawCounterError", { store: STORE_NAMES[mall] }, lang));
+        }
+        const count = Number(rawCount);
+        if (!Number.isSafeInteger(count) || count < 0) {
+            throw new Error(t("invalidDrawCounterError", { store: STORE_NAMES[mall] }, lang));
+        }
+        return count;
     }
 
     const counters = [];
@@ -1610,7 +2171,10 @@ async function decryptJsonWithPassphrase(envelope, passphrase, lang = DEFAULT_LA
         const salt = base64ToBytes(envelope.salt);
         const iv = base64ToBytes(envelope.iv);
         const cipherBytes = base64ToBytes(envelope.data);
-        const iterations = Number(envelope.iterations) || 100000;
+        const iterations = envelope.iterations === undefined ? 100000 : Number(envelope.iterations);
+        if (!Number.isSafeInteger(iterations) || iterations < 100000 || iterations > 1000000) {
+            throw new Error("Invalid PBKDF2 iteration count");
+        }
         const key = await deriveAesGcmKey(passphrase, salt, iterations);
         const plainBuf = await crypto.subtle.decrypt({ name: "AES-GCM", iv }, key, cipherBytes);
         return JSON.parse(new TextDecoder().decode(plainBuf));
@@ -1797,9 +2361,9 @@ function buildRoleAvatarMap(storageObj) {
 if (typeof module !== "undefined") {
     module.exports = {
         STORE_CONFIG, STORE_NAMES, isReloginStoreUrl, accountStorageKey,
-        parseJwtPayload, getJwtExp, isJwtExpired, isJwtExpiringSoon, isExpiredTokenResponse, parseWebhookUrls, buildWebhookBody,
+        parseJwtPayload, getJwtExp, isJwtExpired, isJwtExpiringSoon, isExpiredTokenResponse, isRateLimitResponse, doesJwtAccountMatch, isReloginTokenFresh, translatePassportError, parseWebhookUrls, isHttpUrl, collectLeaderboardWebhookTargets, drawRoundRect, computeLeaderboardLayout, drawLeaderboardCard, buildWebhookBody,
         getWebhookPhotoEndpoint, buildDiscordImagePayload, buildRoleAvatarMap,
-        getRewardIcons, buildSingleDiscordRewardEmbed, getRoleDrawCount,
+        getRewardIcons, buildDrawRequest, extractDrawResult, normalizeWebpayRoles, normalizeWebpayHistory, buildSingleDiscordRewardEmbed, getRoleDrawCount,
         getNextUtcResetTime, getPreResetReloginTime, getPreviousUtcResetTime, getCurrentWeekKey, getTodayUtcDateString, isUtcResetMissed,
         normalizeSearchText, parseSearchQuery, matchesSearch, toCsv, escapeCsvCell,
         stripStoreAccountsPasswords, hasValidCredentials, mergeRewardTotals, REWARD_POINTS, getRewardPoints,

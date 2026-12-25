@@ -94,34 +94,68 @@ function setInputValue(input, value) {
     input.dispatchEvent(new Event("change", { bubbles: true }));
 }
 
+const PASSWORD_LOGIN_ENDPOINT = "/api/v2/passport-login/password";
 let latestApiResponse = null;
 window.addEventListener("message", event => {
     if (event.source !== window) return;
-    if (event.data?.type === "ROK_PASSPORT_API_RESPONSE") {
+    if (event.data?.type !== "ROK_PASSPORT_API_RESPONSE") return;
+    const url = String(event.data?.url || "");
+    if (url.includes(PASSWORD_LOGIN_ENDPOINT)) {
         latestApiResponse = event.data;
     }
 });
 
-function getInPageLoginError(passwordPanel) {
-    const errorEl = passwordPanel?.querySelector(
-        '[role="alert"], [aria-live="assertive"], .ant-form-item-explain-error, .ant-message-error, [class*="error" i]'
-    ) || document.querySelector('.ant-message-error, [role="alert"]');
-    const text = errorEl?.textContent?.trim();
-    return text || null;
+function parsePassportLoginResponse(response) {
+    if (!response || typeof response !== "object") return null;
+    const status = Number(response.status);
+    const data = response.data && typeof response.data === "object" ? response.data : null;
+    const rawCode = data?.code ?? data?.ret ?? data?.err_code ?? data?.error_code;
+    const code = rawCode !== undefined && rawCode !== null && rawCode !== "" ? Number(rawCode) : NaN;
+    const nestedRawCode = data?.data?.err_code ?? data?.data?.error_code ?? data?.data?.code;
+    const nestedCode = nestedRawCode !== undefined && nestedRawCode !== null && nestedRawCode !== "" ? Number(nestedRawCode) : NaN;
+    const msg = String(
+        data?.msg || data?.message || data?.err_msg || data?.error_description || data?.error || ""
+    ).trim();
+
+    const isHttpError = Number.isFinite(status) && status >= 400;
+    const isCodeError = Number.isFinite(code) && code !== 0 && code !== 200;
+    const isNestedError = Number.isFinite(nestedCode) && nestedCode !== 0 && nestedCode !== 200;
+    const isPasswordErrorText = /incorrect|wrong|invalid.{0,15}password|password.{0,15}(error|wrong|incorrect|invalid|validate failed)|sai mật khẩu|mật khẩu không đúng|密码错误|账号或密码错误/i.test(msg);
+
+    if (code === 100024 || isHttpError || isCodeError || isNestedError || isPasswordErrorText) {
+        const errCode = isCodeError ? code : (isNestedError ? nestedCode : status);
+        return {
+            success: false,
+            error: msg || (code === 100024 ? "Incorrect password (code 100024)" : Number.isFinite(errCode) ? `Login failed (code ${errCode})` : "Incorrect password"),
+        };
+    }
+    if (Number.isFinite(code) && (code === 0 || code === 200)) {
+        return { success: true };
+    }
+    return null;
 }
 
-async function waitForLoginResult(passwordPanel, timeoutMs = 6000) {
+function getInPageLoginError(passwordPanel) {
+    const selectors = '[role="alert"], [aria-live="assertive"], .ant-form-item-explain-error, .ant-message-error';
+    const candidates = [
+        ...(passwordPanel ? passwordPanel.querySelectorAll(selectors) : []),
+        ...document.querySelectorAll('.ant-message-error, [role="alert"]'),
+    ];
+    for (const el of candidates) {
+        if (el.getClientRects().length === 0) continue;
+        const text = el.textContent?.trim();
+        if (text) return text;
+    }
+    return null;
+}
+
+async function waitForLoginResult(passwordPanel, timeoutMs = 15000) {
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
         if (latestApiResponse) {
-            const { data } = latestApiResponse;
-            if (data?.code === 200 || data?.code === 0) {
-                return { success: true };
-            }
-            const errorMsg = data?.msg || data?.message || (data?.code ? `Login error (code ${data.code})` : null);
-            if (errorMsg) {
-                return { success: false, error: errorMsg };
-            }
+            const parsed = parsePassportLoginResponse(latestApiResponse);
+            if (parsed) return parsed;
+            latestApiResponse = null;
         }
 
         const domError = getInPageLoginError(passwordPanel);
@@ -209,10 +243,11 @@ async function reportFinished(success, error) {
         const submit = passwordPanel.querySelector('button[type="submit"]');
         if (!submit) throw new Error("Could not find submit button in password tab.");
         await delay(600);
+        latestApiResponse = null;
         submit.click();
-        const outcome = await waitForLoginResult(passwordPanel, 6000);
+        const outcome = await waitForLoginResult(passwordPanel, 15000);
         if (!outcome.success) {
-            reportFinished(false, outcome.error);
+            await reportFinished(false, outcome.error);
         }
     } catch (error) {
         console.error("[LilithDraw] Store auto-login failed:", error);

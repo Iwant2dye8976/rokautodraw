@@ -391,6 +391,15 @@ textarea:focus-visible {
   pointer-events: none;
 }
 
+.is-pending,
+.btn-icon-util.is-pending,
+.btn-pill.is-pending,
+.btn-pill-outline.is-pending {
+  cursor: wait;
+  opacity: 0.6;
+  pointer-events: none;
+}
+
 .btn-icon-util.is-loading svg {
   animation: spin 0.8s linear infinite;
 }

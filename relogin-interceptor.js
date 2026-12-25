@@ -7,6 +7,7 @@
     window.__rokPassportInterceptorLoaded = true;
 
     const TARGET_ENDPOINTS = [
+        "/api/v2/passport-login/password",
         "/passport-login/",
         "/login",
         "/auth",
@@ -24,7 +25,7 @@
                 url,
                 status,
                 data,
-            }, "*");
+            }, window.location.origin);
         } catch {}
     }
 
@@ -34,7 +35,10 @@
         window.fetch = async function (...args) {
             const response = await originalFetch.apply(this, args);
             try {
-                const url = typeof args[0] === "string" ? args[0] : (args[0]?.url || "");
+                const req = args[0];
+                const url = typeof req === "string"
+                    ? req
+                    : (req instanceof URL ? req.href : (req?.url || ""));
                 if (isTargetUrl(url)) {
                     const clone = response.clone();
                     void (async () => {
@@ -65,7 +69,11 @@
                     if (isTargetUrl(this._rokUrl)) {
                         let data = null;
                         try {
-                            data = JSON.parse(this.responseText);
+                            if (this.responseType === "json") {
+                                data = this.response;
+                            } else if (this.responseType === "" || this.responseType === "text") {
+                                data = JSON.parse(this.responseText);
+                            }
                         } catch {}
                         if (data && typeof data === "object") {
                             dispatchResult(this._rokUrl, this.status, data);
